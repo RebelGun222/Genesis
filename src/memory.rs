@@ -1,13 +1,13 @@
 //! Episodic storage with accessibility decay. Decay never deletes source records.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Outcome {
     Success,
     Failure,
     Unknown,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Episode {
     pub id: u64,
     pub event: String,
@@ -24,7 +24,8 @@ pub struct Episode {
 
 #[derive(Debug, Default)]
 pub struct Memory {
-    episodes: Vec<Episode>,
+    pub(crate) episodes: Vec<Episode>,
+    pub(crate) dirty: Option<std::collections::BTreeSet<usize>>,
     tick: u64,
 }
 
@@ -43,6 +44,9 @@ impl Memory {
     ) -> u64 {
         self.tick += 1;
         let id = self.tick;
+        if let Some(dirty) = self.dirty.as_mut() {
+            dirty.insert(self.episodes.len());
+        }
         self.episodes.push(Episode {
             id,
             event: event.into(),
@@ -84,6 +88,9 @@ impl Memory {
 
     pub(crate) fn rehearse(&mut self, index: usize) -> &Episode {
         self.tick += 1;
+        if let Some(dirty) = self.dirty.as_mut() {
+            dirty.insert(index);
+        }
         let episode = &mut self.episodes[index];
         episode.repetitions = episode.repetitions.saturating_add(1);
         episode.last_access_tick = self.tick;

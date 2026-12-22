@@ -1,5 +1,9 @@
 //! Single-writer asynchronous driver for an ordered online learner.
-use crate::{Brain, BrainReport, InputError, Origin};
+use crate::{
+    storage::{Error, Store},
+    Brain, BrainReport, InputError, Origin,
+};
+use std::path::Path;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
@@ -8,7 +12,7 @@ enum Request {
         event: String,
         input: Vec<f32>,
         observation: f32,
-        result: oneshot::Sender<Result<BrainReport, InputError>>,
+        result: oneshot::Sender<Result<BrainReport, SubmitError>>,
     },
     Derive {
         key: String,
@@ -27,11 +31,17 @@ enum Request {
 #[derive(Clone)]
 pub struct Sender(mpsc::Sender<Request>);
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SubmitError {
+    #[error("worker closed")]
     Closed,
+    #[error("could not save state: {0}")]
+    Storage(String),
+    #[error(transparent)]
     Invalid(InputError),
+    #[error("invalid evidence")]
     InvalidEvidence,
+    #[error("unknown belief")]
     UnknownBelief,
 }
 
@@ -62,7 +72,6 @@ impl Sender {
             result,
         })
         .await?
-        .map_err(SubmitError::Invalid)
     }
 
     pub async fn derive(&self, key: String, parents: Vec<usize>) -> Result<usize, SubmitError> {
@@ -74,7 +83,8 @@ impl Sender {
         .await?
     }
 
-    /// Use the identity of the primary source. Acknowledges enqueueing a revision.
+    /// Use the identity of the primary source. The volatile queue acknowledges
+    /// enqueueing a revision. The persistent queue first commits the revised graph.
     pub async fn evidence(
         &self,
         belief: usize,
@@ -119,54 +129,112 @@ pub fn spawn(mut brain: Brain, capacity: usize) -> (Sender, JoinHandle<Brain>) {
             let Some(request) = rx.recv().await else {
                 break;
             };
-            let count = brain.knowledge().beliefs().len();
-            match request {
-                Request::Observe {
-                    event,
-                    input,
-                    observation,
-                    result,
-                } => {
-                    let _ = result.send(brain.try_experience(&event, &input, observation));
-                }
-                Request::Derive {
-                    key,
-                    parents,
-                    result,
-                } => {
-                    let answer = if parents.is_empty() || parents.iter().any(|&i| i >= count) {
-                        Err(SubmitError::UnknownBelief)
-                    } else {
-                        Ok(brain
-                            .knowledge_mut()
-                            .remember(&key, Origin::Derived(parents)))
-                    };
-                    let _ = result.send(answer);
-                }
-                Request::Evidence {
-                    belief,
-                    source,
-                    strength,
-                    result,
-                } => {
-                    let answer = if belief >= count {
-                        Err(SubmitError::UnknownBelief)
-                    } else if source.trim().is_empty() || !(-1.0..=1.0).contains(&strength) {
-                        Err(SubmitError::InvalidEvidence)
-                    } else {
-                        brain.knowledge_mut().evidence(belief, &source, strength);
-                        Ok(())
-                    };
-                    let _ = result.send(answer);
-                }
-                Request::Flush(done) => {
-                    settle(&mut brain).await;
-                    let _ = done.send(());
-                }
+            if matches!(request, Request::Flush(_)) {
+                settle(&mut brain).await;
             }
+            dispatch(request, &mut brain, None).expect("no storage in volatile mode");
         }
         settle(&mut brain).await;
         brain
     });
     (Sender(tx), task)
+}
+
+fn finish<T>(
+    answer: Result<T, SubmitError>,
+    reply: oneshot::Sender<Result<T, SubmitError>>,
+    brain: &mut Brain,
+    store: Option<&mut Store>,
+) -> Result<(), Error> {
+    if let (Ok(_), Some(db)) = (&answer, store) {
+        if let Err(error) = db.commit(brain) {
+            let _ = reply.send(Err(SubmitError::Storage(error.to_string())));
+            return Err(error);
+        }
+    }
+    let _ = reply.send(answer);
+    Ok(())
+}
+
+fn dispatch(request: Request, brain: &mut Brain, store: Option<&mut Store>) -> Result<(), Error> {
+    let count = brain.knowledge().beliefs().len();
+    match request {
+        Request::Observe {
+            event,
+            input,
+            observation,
+            result,
+        } => {
+            let answer = brain
+                .try_experience(&event, &input, observation)
+                .map_err(SubmitError::Invalid);
+            finish(answer, result, brain, store)
+        }
+        Request::Derive {
+            key,
+            parents,
+            result,
+        } => {
+            let answer = if parents.is_empty() || parents.iter().any(|&i| i >= count) {
+                Err(SubmitError::UnknownBelief)
+            } else {
+                Ok(brain
+                    .knowledge_mut()
+                    .remember(&key, Origin::Derived(parents)))
+            };
+            finish(answer, result, brain, store)
+        }
+        Request::Evidence {
+            belief,
+            source,
+            strength,
+            result,
+        } => {
+            let answer = if belief >= count {
+                Err(SubmitError::UnknownBelief)
+            } else if source.trim().is_empty() || !(-1.0..=1.0).contains(&strength) {
+                Err(SubmitError::InvalidEvidence)
+            } else {
+                brain.knowledge_mut().evidence(belief, &source, strength);
+                Ok(())
+            };
+            finish(answer, result, brain, store)
+        }
+        Request::Flush(done) => {
+            let _ = done.send(());
+            Ok(())
+        }
+    }
+}
+
+/// Open or initialize a durable single-writer queue. A successful response means
+/// the model, revised graph and episode changes committed together. Database
+/// errors terminate this writer. Reopen to read the last committed version.
+pub async fn spawn_persistent(
+    path: impl AsRef<Path>,
+    dimension: usize,
+    capacity: usize,
+) -> Result<(Sender, JoinHandle<Result<Brain, Error>>), Error> {
+    if capacity == 0 {
+        return Err(Error::Invalid("zero queue capacity"));
+    }
+    let path = path.as_ref().to_owned();
+    let mut state = tokio::task::spawn_blocking(move || Store::open(&path, dimension)).await??;
+    let (tx, mut rx) = mpsc::channel::<Request>(capacity);
+    let task = tokio::spawn(async move {
+        while let Some(request) = rx.recv().await {
+            // Transfer ownership only. No cloning of the brain or blocking the executor on disk I/O.
+            state = tokio::task::spawn_blocking(move || {
+                let (store, brain) = &mut state;
+                dispatch(request, brain, Some(store))?;
+                Ok::<_, Error>(state)
+            })
+            .await??;
+        }
+        let (_, mut brain) = state;
+        brain.memory.dirty = None;
+        brain.knowledge.dirty = None;
+        Ok(brain)
+    });
+    Ok((Sender(tx), task))
 }

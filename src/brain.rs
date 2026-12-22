@@ -20,10 +20,13 @@ pub struct BrainReport {
     pub signals: Vec<Signal>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum InputError {
+    #[error("unexpected input dimension")]
     Dimension,
+    #[error("inputs and target must be finite")]
     NonFinite,
+    #[error("inputs and target must be in [-1, 1]")]
     OutsideUnitRange,
 }
 
@@ -39,13 +42,20 @@ fn validate(values: &[f32]) -> Result<(), InputError> {
     Ok(())
 }
 
-pub struct Brain {
+// Keep the binary checkpoint private. A complete Brain also requires the
+// separately indexed records and initialized prediction buffers.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Model {
     predictor: Predictor,
-    memory: Memory,
     associations: Network,
-    knowledge: Knowledge,
     /// Most recent episode slot per salient feature. Never scan the archive on a read.
     recent: Vec<Option<usize>>,
+}
+
+pub struct Brain {
+    pub(crate) model: Model,
+    pub(crate) memory: Memory,
+    pub(crate) knowledge: Knowledge,
 }
 
 struct Probe {
@@ -59,19 +69,40 @@ impl Brain {
     pub fn new(dimension: usize) -> Self {
         assert!(dimension > 0);
         Self {
-            predictor: Predictor::new(dimension),
+            model: Model {
+                predictor: Predictor::new(dimension),
+                associations: Network::new(dimension),
+                recent: vec![None; dimension],
+            },
             memory: Memory::new(),
-            associations: Network::new(dimension),
             knowledge: Knowledge::default(),
-            recent: vec![None; dimension],
         }
+    }
+
+    pub fn dimension(&self) -> usize {
+        self.model.recent.len()
+    }
+
+    pub(crate) fn restore_core(&mut self) -> bool {
+        let dim = self.dimension();
+        dim > 0 && self.model.predictor.restore_buffers(dim) && self.model.associations.valid(dim)
+    }
+
+    pub(crate) fn valid_recall_index(&self) -> bool {
+        let mut recent = vec![None; self.dimension()];
+        for (slot, episode) in self.memory.episodes().iter().enumerate() {
+            for i in salient(&episode.features) {
+                recent[i] = Some(slot);
+            }
+        }
+        self.model.recent == recent
     }
 
     pub fn memory(&self) -> &Memory {
         &self.memory
     }
     pub fn associations(&self) -> &Network {
-        &self.associations
+        &self.model.associations
     }
     pub fn knowledge(&self) -> &Knowledge {
         &self.knowledge
@@ -85,7 +116,9 @@ impl Brain {
         let mut best = 0.0;
         let mut recalled = (None, 0.0);
         for &i in cues {
-            let Some(slot) = self.recent[i] else { continue };
+            let Some(slot) = self.model.recent[i] else {
+                continue;
+            };
             let episode = &self.memory.episodes()[slot];
             let mut product = 0.0;
             let mut stored_energy = 0.0;
@@ -113,14 +146,14 @@ impl Brain {
     }
 
     fn probe(&mut self, sensory: &[f32]) -> Result<Probe, InputError> {
-        if sensory.len() != self.recent.len() {
+        if sensory.len() != self.model.recent.len() {
             return Err(InputError::Dimension);
         }
         validate(sensory)?;
         let cues = salient(sensory);
-        let spread = self.associations.spread(sensory, &cues);
+        let spread = self.model.associations.spread(sensory, &cues);
         let (recalled, value) = self.recall(sensory, &cues);
-        let forecast = self.predictor.read(sensory, &cues, &spread, value);
+        let forecast = self.model.predictor.read(sensory, &cues, &spread, value);
         Ok(Probe {
             forecast,
             spread,
@@ -158,14 +191,14 @@ impl Brain {
         let prediction = forecast.value;
         let error = observation - prediction;
         let reflection = error - forecast.bias;
-        self.predictor.write(sensory, observation, forecast);
+        self.model.predictor.write(sensory, observation, forecast);
 
         let recalled = recalled.map(|slot| self.memory.rehearse(slot).id);
         let belief_id = self
             .knowledge
             .remember(event, Origin::Observation("input".into()));
         let mut hypotheses = Vec::new();
-        for (i, j) in self.associations.observe(sensory, &cues) {
+        for (i, j) in self.model.associations.observe(sensory, &cues) {
             let key = format!("coactive({i},{j})");
             hypotheses.push(self.knowledge.remember(&key, Origin::Hypothesis));
         }
@@ -182,7 +215,7 @@ impl Brain {
                 .record(event, sensory.to_vec(), prediction, observation, outcome);
         self.memory.annotate_last(belief_id, &hypotheses);
         for i in cues {
-            self.recent[i] = Some(slot);
+            self.model.recent[i] = Some(slot);
         }
 
         let signals = vec![

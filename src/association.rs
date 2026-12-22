@@ -1,7 +1,7 @@
 //! Event-driven associative memory. Logical time is independent of wall time.
 use std::collections::VecDeque;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Network {
     activity: Vec<f32>,
     edges: Vec<Vec<(usize, f32)>>,
@@ -15,6 +15,20 @@ impl Network {
             edges: vec![Vec::new(); size],
             queue: VecDeque::new(),
         }
+    }
+
+    pub(crate) fn valid(&self, dimension: usize) -> bool {
+        self.activity.len() == dimension
+            && self.edges.len() == dimension
+            && self.activity.iter().all(|a| a.abs() <= 1.)
+            && self.edges.iter().all(|edges| {
+                edges.len() <= 12 && edges.iter().all(|(to, w)| *to < dimension && w.abs() <= 1.)
+            })
+            && self.queue.len() <= 4096
+            && self
+                .queue
+                .iter()
+                .all(|(to, v)| *to < dimension && v.abs() <= 1.)
     }
 
     pub fn connect(&mut self, from: usize, to: usize, weight: f32) {

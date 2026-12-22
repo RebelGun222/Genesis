@@ -31,13 +31,16 @@ pub(crate) struct Readout {
     direct_raw: f32,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Predictor {
     // Separate rows predict the value, absolute residual and signed residual.
     rows: [Vec<f32>; 3],
     direct: Vec<f32>,
+    #[serde(skip)]
     direct_key: Vec<f32>,
     context_weight: f32,
     trace: Vec<f32>,
+    #[serde(skip)]
     key: Vec<f32>,
 }
 
@@ -56,6 +59,27 @@ impl Predictor {
             trace: vec![0.; dim],
             key: vec![0.; size],
         }
+    }
+
+    pub(crate) fn restore_buffers(&mut self, dim: usize) -> bool {
+        let size = 3 * dim + PAIR_BINS + 2;
+        if self.direct.len() != dim
+            || self.trace.len() != dim
+            || self.rows.iter().any(|r| r.len() != size)
+            || !(0.0..=1.0).contains(&self.context_weight)
+            || !self.trace.iter().all(|v| v.abs() <= 1.)
+            || !self
+                .rows
+                .iter()
+                .flatten()
+                .chain(&self.direct)
+                .all(|v| v.is_finite())
+        {
+            return false;
+        }
+        self.key.resize(size, 0.);
+        self.direct_key.resize(dim, 0.);
+        true
     }
 
     /// Build and retain the exact key that produced this forecast. No target access.

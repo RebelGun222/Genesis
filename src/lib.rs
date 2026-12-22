@@ -5,6 +5,7 @@ pub mod knowledge;
 pub mod memory;
 pub mod regions;
 pub mod runtime;
+pub mod storage;
 
 pub use brain::{Brain, BrainReport, InputError};
 pub use knowledge::{Belief, Knowledge, Origin};

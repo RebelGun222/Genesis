@@ -1,14 +1,14 @@
 //! Experimental belief graph. Repetition is not independent evidence.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Origin {
     Observation(String),
     Hypothesis,
     Derived(Vec<usize>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Belief {
     pub key: String,
     pub origins: Vec<Origin>,
@@ -21,6 +21,7 @@ pub struct Belief {
 #[derive(Default)]
 pub struct Knowledge {
     beliefs: Vec<Belief>,
+    pub(crate) dirty: Option<BTreeSet<usize>>,
     index: BTreeMap<String, usize>,
     dependents: Vec<BTreeSet<usize>>,
     pending: VecDeque<usize>,
@@ -28,6 +29,35 @@ pub struct Knowledge {
 }
 
 impl Knowledge {
+    // Check cross-references first. No revisions run during restoration.
+    pub(crate) fn from_records(records: Vec<Belief>) -> Option<Self> {
+        let n = records.len();
+        let mut graph = Self {
+            beliefs: records,
+            dependents: vec![BTreeSet::new(); n],
+            ..Self::default()
+        };
+        for (id, b) in graph.beliefs.iter().enumerate() {
+            if graph.index.insert(b.key.clone(), id).is_some()
+                || b.repetitions == 0
+                || b.origins.is_empty()
+                || b.history.last() != Some(&b.confidence)
+                || !b.history.iter().all(|s| (0.0..=1.).contains(s))
+                || !b.evidence.values().all(|s| s.abs() <= 1.)
+            {
+                return None;
+            }
+            for origin in &b.origins {
+                if let Origin::Derived(parents) = origin {
+                    for &p in parents {
+                        graph.dependents.get_mut(p)?.insert(id);
+                    }
+                }
+            }
+        }
+        Some(graph)
+    }
+
     pub fn beliefs(&self) -> &[Belief] {
         &self.beliefs
     }
@@ -68,6 +98,9 @@ impl Knowledge {
             self.dependents.push(BTreeSet::new());
             id
         };
+        if let Some(dirty) = self.dirty.as_mut() {
+            dirty.insert(id);
+        }
         let belief = &mut self.beliefs[id];
         belief.repetitions = belief.repetitions.saturating_add(1);
         if belief.origins.contains(&origin) {
@@ -88,6 +121,9 @@ impl Knowledge {
         assert!(strength.is_finite() && (-1.0..=1.0).contains(&strength));
         if self.beliefs[id].evidence.get(source) == Some(&strength) {
             return;
+        }
+        if let Some(dirty) = self.dirty.as_mut() {
+            dirty.insert(id);
         }
         self.beliefs[id]
             .evidence
@@ -134,6 +170,9 @@ impl Knowledge {
             let score = 1.0 / (1.0 + (-sum).exp());
             let belief = &mut self.beliefs[id];
             if (belief.confidence - score).abs() > 0.000001 {
+                if let Some(dirty) = self.dirty.as_mut() {
+                    dirty.insert(id);
+                }
                 belief.confidence = score;
                 belief.history.push(score);
             }
