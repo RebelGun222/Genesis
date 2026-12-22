@@ -329,3 +329,43 @@ fn long_cyclic_dependencies_survive_reopening_without_self_confirmation() {
             .all(|b| b.history.len() == 3 && (b.confidence - 0.26894143).abs() < 1e-6));
     });
 }
+
+#[test]
+fn first_read_after_interrupted_disk_write_recovers_the_last_commit() {
+    const CHILD: &str = "GENESIS_TEST_INTERRUPTED_DIR";
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let path = std::path::PathBuf::from(dir).join("interrupted.db");
+        assert!(!path.exists());
+        run(async {
+            let (tx, worker) = runtime::spawn_persistent(&path, 1, 1).await.unwrap();
+            tx.observe("committed".into(), vec![1.], 0.8).await.unwrap();
+            drop(tx);
+            worker.await.unwrap().unwrap();
+        });
+        // Spill an uncommitted page to disk and exit before SQLite can roll back.
+        let mut db = Connection::open(path).unwrap();
+        let write = db.transaction().unwrap();
+        write
+            .execute("UPDATE checkpoint SET data=X'FF'", [])
+            .unwrap();
+        write.cache_flush().unwrap();
+        std::process::exit(42);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "first_read_after_interrupted_disk_write_recovers_the_last_commit",
+        ])
+        .env(CHILD, dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(child.status.code(), Some(42), "{child:?}");
+    let path = dir.path().join("interrupted.db");
+    assert!(dir.path().join("interrupted.db-journal").exists());
+    let mut saved = storage::load(&path).unwrap();
+    let mut control = Brain::new(1);
+    control.experience("committed", &[1.], 0.8);
+    assert_eq!(saved.memory().episodes(), control.memory().episodes());
+    assert_eq!(saved.predict(&[1.]), control.predict(&[1.]));
+}

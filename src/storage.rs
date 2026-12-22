@@ -172,7 +172,22 @@ fn restore(tx: &Transaction<'_>) -> Result<(i64, Brain)> {
 
 /// Read the complete committed state without creating a file or rehearsing any episode.
 pub fn load(path: impl AsRef<Path>) -> Result<Brain> {
-    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let path = path.as_ref();
+    match read_snapshot(path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        // A crash can leave dirty pages on disk. Allow only SQLite's recovery
+        // to write them back. Never turn a missing file into a fresh database.
+        Err(Error::Sqlite(rusqlite::Error::SqliteFailure(code, _)))
+            if code.extended_code.get() == rusqlite::ffi::SQLITE_READONLY_ROLLBACK =>
+        {
+            read_snapshot(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        }
+        result => result,
+    }
+}
+
+fn read_snapshot(path: &Path, flags: OpenFlags) -> Result<Brain> {
+    let mut db = Connection::open_with_flags(path, flags)?;
+    db.pragma_update(None, "query_only", true)?;
     let tx = db.transaction()?;
     let (_, brain) = restore(&tx)?;
     tx.commit()?;
