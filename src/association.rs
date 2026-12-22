@@ -25,7 +25,45 @@ impl Network {
 
     pub fn stimulate(&mut self, node: usize, value: f32) {
         assert!(node < self.activity.len() && value.is_finite());
-        self.queue.push_back((node, value.clamp(-1.0, 1.0)));
+        if self.queue.len() < 4096 {
+            self.queue.push_back((node, value.clamp(-1.0, 1.0)));
+        }
+    }
+
+    /// Learn candidate links from co-activation, without asserting factual truth.
+    /// The cap bounds new outgoing connections per node.
+    pub fn discover(&mut self, threshold: f32, cap: usize) -> usize {
+        assert!(threshold.is_finite() && (0.0..=1.0).contains(&threshold));
+        let active: Vec<usize> = self.activity.iter().enumerate()
+            .filter_map(|(i, a)| (*a > threshold).then_some(i))
+            .collect();
+        let mut added = 0;
+        for &source in &active {
+            for &target in &active {
+                if self.edges[source].len() >= cap {
+                    break;
+                }
+                if source != target && !self.edges[source].iter().any(|e| e.0 == target) {
+                    self.edges[source].push((target, 0.1));
+                    added += 1;
+                }
+            }
+        }
+        added
+    }
+
+    /// Weaken access paths without deleting the stored graph.
+    pub fn decay_links(&mut self, factor: f32) {
+        assert!(factor.is_finite() && (0.0..=1.0).contains(&factor));
+        for edges in &mut self.edges {
+            for (_, weight) in edges {
+                *weight *= factor;
+            }
+        }
+    }
+
+    pub fn link_weight(&self, source: usize, target: usize) -> Option<f32> {
+        self.edges.get(source)?.iter().find(|e| e.0 == target).map(|e| e.1)
     }
 
     pub fn pending(&self) -> usize {
@@ -75,6 +113,33 @@ impl Network {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coactivation_creates_retrievable_association() {
+        let mut net = Network::new(3);
+        net.stimulate(0, 1.0);
+        net.stimulate(1, 1.0);
+        net.run(100);
+        assert_eq!(net.discover(0.5, 2), 2);
+        assert_eq!(net.discover(0.5, 2), 0);
+        assert_eq!(net.link_weight(0, 2), None);
+        let before = net.link_weight(0, 1).unwrap();
+        net.consolidate(0.2);
+        assert!(net.link_weight(0, 1).unwrap() > before);
+        net.decay_links(0.5);
+        assert!(net.link_weight(0, 1).is_some());
+    }
+
+    #[test]
+    fn discovery_respects_capacity() {
+        let mut net = Network::new(4);
+        for i in 0..4 {
+            net.stimulate(i, 1.0);
+        }
+        net.run(100);
+        assert_eq!(net.discover(0.5, 1), 4);
+        assert!(net.edges.iter().all(|e| e.len() <= 1));
+    }
 
     #[test]
     fn one_stimulus_reaches_indirect_memory() {
