@@ -4,6 +4,7 @@ pub mod consolidation;
 mod delta;
 pub mod knowledge;
 pub mod memory;
+pub mod motivation;
 pub mod regions;
 pub mod runtime;
 pub mod storage;
