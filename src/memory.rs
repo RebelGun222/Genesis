@@ -1,12 +1,18 @@
 //! Episodic storage with accessibility decay. Decay never deletes source records.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Outcome { Success, Failure, Unknown }
+pub enum Outcome {
+    Success,
+    Failure,
+    Unknown,
+}
 
 #[derive(Debug, Clone)]
 pub struct Episode {
     pub id: u64,
     pub event: String,
+    pub belief_id: Option<usize>,
+    pub hypotheses: Vec<usize>,
     pub features: Vec<f32>,
     pub expectation: f32,
     pub observation: f32,
@@ -23,17 +29,40 @@ pub struct Memory {
 }
 
 impl Memory {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
 
-    pub fn record(&mut self, event: impl Into<String>, features: Vec<f32>, expectation: f32, observation: f32, outcome: Outcome) -> u64 {
+    pub fn record(
+        &mut self,
+        event: impl Into<String>,
+        features: Vec<f32>,
+        expectation: f32,
+        observation: f32,
+        outcome: Outcome,
+    ) -> u64 {
         self.tick += 1;
         let id = self.tick;
         self.episodes.push(Episode {
-            id, event: event.into(), features, expectation, observation, outcome,
+            id,
+            event: event.into(),
+            features,
+            expectation,
+            observation,
+            outcome,
+            belief_id: None,
+            hypotheses: Vec::new(),
             importance: (observation - expectation).abs().clamp(0.0, 1.0),
-            repetitions: 1, last_access_tick: self.tick,
+            repetitions: 1,
+            last_access_tick: self.tick,
         });
         id
+    }
+
+    pub(crate) fn annotate_last(&mut self, belief_id: usize, hypotheses: &[usize]) {
+        let event = self.episodes.last_mut().expect("record before annotating");
+        event.belief_id = Some(belief_id);
+        event.hypotheses.extend_from_slice(hypotheses);
     }
 
     pub fn advance(&mut self, ticks: u64) {
@@ -49,15 +78,24 @@ impl Memory {
     }
 
     pub fn retrieve(&mut self, id: u64) -> Option<&Episode> {
-        self.tick += 1;
-        let episode = self.episodes.iter_mut().find(|e| e.id == id)?;
-        episode.repetitions = episode.repetitions.saturating_add(1);
-        episode.last_access_tick = self.tick;
-        Some(episode)
+        let index = self.episodes.binary_search_by_key(&id, |e| e.id).ok()?;
+        Some(self.rehearse(index))
     }
 
-    pub fn episodes(&self) -> &[Episode] { &self.episodes }
-    pub fn tick(&self) -> u64 { self.tick }
+    pub(crate) fn rehearse(&mut self, index: usize) -> &Episode {
+        self.tick += 1;
+        let episode = &mut self.episodes[index];
+        episode.repetitions = episode.repetitions.saturating_add(1);
+        episode.last_access_tick = self.tick;
+        episode
+    }
+
+    pub fn episodes(&self) -> &[Episode] {
+        &self.episodes
+    }
+    pub fn tick(&self) -> u64 {
+        self.tick
+    }
 }
 
 #[cfg(test)]

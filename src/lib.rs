@@ -1,10 +1,12 @@
 pub mod association;
 pub mod brain;
+mod delta;
+pub mod knowledge;
 pub mod memory;
 pub mod regions;
+pub mod runtime;
 
-pub use brain::{Brain, BrainReport};
+pub use brain::{Brain, BrainReport, InputError};
+pub use knowledge::{Belief, Knowledge, Origin};
 pub use memory::{Episode, Memory, Outcome};
 pub use regions::{Region, RegionId, Signal};
-
-pub mod knowledge;

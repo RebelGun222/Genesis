@@ -20,7 +20,12 @@ impl Network {
     pub fn connect(&mut self, from: usize, to: usize, weight: f32) {
         assert!(from < self.activity.len() && to < self.activity.len());
         assert!(weight.is_finite());
-        self.edges[from].push((to, weight.clamp(-1.0, 1.0)));
+        let clipped = weight.clamp(-1., 1.);
+        if let Some(edge) = self.edges[from].iter_mut().find(|e| e.0 == to) {
+            edge.1 = clipped;
+        } else {
+            self.edges[from].push((to, clipped));
+        }
     }
 
     pub fn stimulate(&mut self, node: usize, value: f32) {
@@ -30,11 +35,79 @@ impl Network {
         }
     }
 
+    /// One transient probe. The queue is local so a speculative read cannot
+    /// consume or append to any pending events, or train its own associations.
+    pub(crate) fn spread(&self, input: &[f32], cues: &[usize]) -> Vec<f32> {
+        let mut output = vec![0.0; input.len()];
+        let mut queue = VecDeque::new();
+        for &node in cues {
+            queue.push_back((node, input[node]));
+        }
+        // Every hop transmits at most half the absolute incoming mass.
+        // Six starting nodes, 0.01 cutoff and a hard limit on total work.
+        for _ in 0..128 {
+            let Some((source, value)) = queue.pop_front() else {
+                break;
+            };
+            let outgoing = &self.edges[source];
+            let mass: f32 = outgoing.iter().map(|(_, w)| w.abs()).sum();
+            let scale = 0.5 * value / mass.max(1.0);
+            for &(target, weight) in outgoing {
+                let signal = scale * weight;
+                if signal.abs() >= 0.01 {
+                    output[target] = (output[target] + signal).clamp(-1., 1.);
+                    queue.push_back((target, signal));
+                }
+            }
+        }
+        output
+    }
+
+    /// The online path uses only co-observed features as support. Internally
+    /// activated neighbors are deliberately excluded from consolidation.
+    pub(crate) fn observe(&mut self, input: &[f32], cues: &[usize]) -> Vec<(usize, usize)> {
+        const FAN_OUT: usize = 12;
+        let active: Vec<_> = cues.iter().copied().filter(|&i| input[i] > 0.5).collect();
+        let mut pairs = Vec::new();
+        for (pos, &a) in active.iter().enumerate() {
+            for (to, weight) in &mut self.edges[a] {
+                if !active.contains(to) {
+                    *weight *= 0.97;
+                }
+            }
+            for &b in &active[pos + 1..] {
+                pairs.push((a, b));
+                let rate = 0.2 * input[a] * input[b];
+                for (from, to) in [(a, b), (b, a)] {
+                    let edges = &mut self.edges[from];
+                    if let Some((_, w)) = edges.iter_mut().find(|e| e.0 == to) {
+                        *w += rate * (1.0 - *w);
+                    } else if edges.len() < FAN_OUT {
+                        edges.push((to, rate));
+                    } else {
+                        // Replace only weak access paths. Episodes retain the pair.
+                        let weakest = edges
+                            .iter_mut()
+                            .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+                            .unwrap();
+                        if weakest.1.abs() < rate {
+                            *weakest = (to, rate);
+                        }
+                    }
+                }
+            }
+        }
+        pairs
+    }
+
     /// Learn candidate links from co-activation, without asserting factual truth.
     /// The cap bounds new outgoing connections per node.
     pub fn discover(&mut self, threshold: f32, cap: usize) -> usize {
         assert!(threshold.is_finite() && (0.0..=1.0).contains(&threshold));
-        let active: Vec<usize> = self.activity.iter().enumerate()
+        let active: Vec<usize> = self
+            .activity
+            .iter()
+            .enumerate()
             .filter_map(|(i, a)| (*a > threshold).then_some(i))
             .collect();
         let mut added = 0;
@@ -63,7 +136,11 @@ impl Network {
     }
 
     pub fn link_weight(&self, source: usize, target: usize) -> Option<f32> {
-        self.edges.get(source)?.iter().find(|e| e.0 == target).map(|e| e.1)
+        self.edges
+            .get(source)?
+            .iter()
+            .find(|e| e.0 == target)
+            .map(|e| e.1)
     }
 
     pub fn pending(&self) -> usize {

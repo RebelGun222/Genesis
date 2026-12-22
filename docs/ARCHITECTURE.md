@@ -1,54 +1,88 @@
-# Genesis: first engineering hypothesis
+# Один цикл Genesis
 
-## Scope
+## От сигнала к прогнозу
 
-Build a falsifiable cognitive-system prototype, not a chatbot claiming subjective experience.
-The present implementation is deterministic, small, and **not yet** a pretrained language model
-or a biologically realistic neural network.
+1. `Brain::probe` проверяет вход и выбирает до шести наибольших по модулю
+   ненулевых признаков. При равенстве приоритет у меньшего индекса.
+2. `Network::spread` передаёт по графу до половины абсолютной силы каждого
+   импульса. Отсекаются сигналы меньше 0,01 по модулю. Локальная очередь
+   обрабатывает до 128 импульсов за запрос. Непройденные пути отбрасываются.
+   Старый интерфейс `stimulate/step/run` остаётся отдельной песочницей.
+3. Для каждого выбранного признака берётся последний связанный с ним эпизод.
+   Если косинусное сходство не ниже 0,6, значимость кандидата определяется
+   сходством, доступностью и удвоенной оценкой соответствующего утверждения.
+   Побеждает один эпизод. Исправление свидетельства в графе может изменить
+   следующий прогноз, сохраняя исходные данные. Более старые совпадения вне
+   этого компактного индекса остаются в архиве и доступны по идентификатору.
+4. Линейный прогноз использует нормированный текущий вход. Второй прогноз
+   учитывает вход, след прошлых сигналов, активацию графа, оценку воспоминания,
+   постоянный признак и попарные произведения до шести признаков. Произведения
+   распределены по 32 позициям. Возможны коллизии. Ключ нормируется по L2.
+5. Общий прогноз равен смеси двух прогнозов. Доля контекста лежит в [0,1] и
+   обновляется проекцией градиентного шага по квадратичной ошибке. Две
+   дополнительные строки весов учатся прогнозировать модуль и знак с величиной
+   ошибки. Рефлексия в отчёте равна фактической ошибке за вычетом ожидаемой
+   систематической ошибки. Эти оценки не калиброваны как вероятности.
 
-## Proposed domains
+## Запись после наблюдения
 
-- **Perception**: sensory vector encoding; the language model can later supply an
-  initial information channel without becoming the ultimate decision-maker.
-- **Association**: connect currently active patterns to other patterns.
-- **Evaluation**: estimate significance and error, not a single immutable global reward.
-- **Prediction**: learn expected outcomes.
-- **Reflection**: compare predicted and observed results, eventually inspect historical
-  decisions and revise learning policies.
-- **Memory**: retain full episodes; decay accessibility rather than automatically deleting
-  original records.
+Используется упрощённое правило обновления из [Gated Delta Networks,
+формула 10](https://arxiv.org/abs/2412.06464) и идея коррекции ассоциативной
+памяти из [Linear Transformers Are Secretly Fast Weight Programmers](https://proceedings.mlr.press/v139/schlag21a.html).
 
-## Communication and development
+Для каждой строки весов `w`, нормированного ключа `k` и цели `y`
 
-Each region owns distinct parameters and exchanges **numeric signals**, not natural-language
-messages. The first prototype uses simple linear adaptive regions and explicit routing.
-Later experiments should test learned routing, recurrent dynamics, learned encoders,
-non-verbal latent compatibility, multi-timescale state, long-term consolidation,
-individual region objectives, and checkpoint restoration.
+```text
+w_next = a * w + b * (y - a * dot(w, k)) * k
+```
 
-A language model may act as an initial teaching / sensory interface, but its assertions
-must not automatically become the system's ground truth.
+Используется тот же ключ и исходное скалярное произведение, что и при чтении.
+Коэффициент сохранения `a = 0.9995`. Скорость записи каждого прогноза
+`b = 0.18 + 0.57 * min(1, abs(y - prediction))`. Для обеих оценок ошибки
+`b = 0.14`. Эти коэффициенты заданы вручную. Обучаемая доля контекста
+обновляется с шагом 0,3. Временной след обновляется после получения ответа
+по правилу `trace = 0.1 * trace + 0.9 * input`. Повторный вызов `predict`
+меняет только рабочие буферы.
 
-## Empirical gates
+Это компактный онлайн-алгоритм с фиксированной картой признаков. В нём нет
+полной архитектуры Gated DeltaNet, обученных проекций или параллельного
+обучения длинных последовательностей. Исходный `AdaptiveRegion` доступен для
+отдельных экспериментов. Основной цикл использует `Predictor`.
 
-1. Repeated experience must alter predictions measurably.
-2. Errors must leave queryable episodes; successful predictions must be recorded too.
-3. Rehearsal must increase accessibility; elapsed time must reduce accessibility without
-   silently deleting episodes.
-4. Removing a region should produce a measurable and explainable behavioral difference
-   once independent region tasks are introduced.
-5. Tests must distinguish real learning from fixed scripted outputs.
-6. Human-readable self-reports must not be used as evidence of consciousness.
+## Что может изменить уверенность
 
-## Current limitations and deliberate next steps
+Для совместно наблюдаемых **положительных** признаков сильнее 0,5 создаётся
+ключ `coactive(i,j)`. На узел приходится до 12 исходящих путей. Совместное
+появление усиливает путь, отсутствие второго признака при активном первом
+ослабляет его. Внутреннее распространение по графу не создаёт свидетельств.
+Каждый эпизод хранит ссылку на ключ входного события и список гипотез.
 
-The initial regions use homogeneous linear models, so specialization is a *label and
-objective*, not yet a distinct learned representation. Region processing is feed-forward,
-not recurrent, and the reflection output is only a provisional signal computed before
-learning. Memory currently lives in RAM and has no checkpoint persistence. There is no
-LLM integration, external sensor connection, GPU acceleration, autonomy daemon, or
-credible general cognition claim. These are future experiments, not completed features.
+Один ключ допускает несколько происхождений. Совпадение определяется точной
+строкой. Счётчик повторений и уникальные происхождения ведутся раздельно.
+Только явный вызов `evidence` меняет показание первичного источника.
+`derive` задаёт логическую зависимость отдельно от близости в графе.
+Оценка равна сигмоиде суммы по уникальным источникам, включая предков.
+Для разных показаний одного источника на разных узлах берётся минимум.
+Это эвристика, она не определяет независимость источников или истинность
+логического вывода. Исправление на одном узле не переписывает другие узлы.
 
-The next milestone should add persistent, versioned episodes and reproducible replay,
-then test recurrent communication and learned inter-region adapters under strict CPU/GPU
-budgets before introducing an LLM.
+## Асинхронная обработка и ресурсы
+
+`runtime::spawn` принимает запросы через ограниченный канал Tokio.
+Несколько отправителей могут работать одновременно. Состояние меняет один
+обработчик в порядке очереди. При заполнении канала отправитель ждёт. После
+приёма сообщения отмена ожидания ответа не отменяет обработку. При отсутствии
+входных сигналов обработчик завершает отложенный пересмотр порциями по 16 узлов,
+затем ждёт без опроса. Для границы между измерениями вызовите `flush`.
+После удаления всех отправителей дождитесь `JoinHandle` для получения `Brain`.
+
+Обход предков одного узла и пометка потомков могут затронуть весь связанный
+подграф. Размер порции ограничивает число пересматриваемых узлов, время одного
+обхода зависит от размеров графа. Области не работают в отдельных потоках.
+
+При входе длины d контекстный ключ имеет длину 3d+34. Три контекстные
+строки, прямая строка и один коэффициент смешивания дают 10d+103 обучаемых
+чисел f32. Граф, буферы, история и архив учитываются отдельно. Чтение
+предиктора линейно по d. Архив растёт с числом событий, все данные пока
+живут в RAM. Следующий эксперимент с долговременным хранением должен проверить
+совпадение прогнозов после восстановления и ограничить размер горячего индекса.

@@ -4,11 +4,20 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -16,6 +25,10 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
       - name: Lint
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Tests
-        run: cargo test --all-targets
+        run: cargo test --locked --all-targets
+      - name: Run integrated demo
+        run: cargo run --locked
+      - name: Online evaluation
+        run: cargo run --locked --release --example stream -- --holdout

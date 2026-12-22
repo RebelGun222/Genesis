@@ -1,7 +1,7 @@
 //! Experimental belief graph. Repetition is not independent evidence.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Origin {
     Observation(String),
     Hypothesis,
@@ -32,6 +32,10 @@ impl Knowledge {
         &self.beliefs
     }
 
+    pub fn find(&self, key: &str) -> Option<usize> {
+        self.index.get(key).copied()
+    }
+
     pub fn pending(&self) -> usize {
         self.pending.len()
     }
@@ -42,7 +46,12 @@ impl Knowledge {
         }
     }
 
-    pub fn remember(&mut self, key: &str, origin: Origin) -> usize {
+    pub fn remember(&mut self, key: &str, mut origin: Origin) -> usize {
+        if let Origin::Derived(parents) = &mut origin {
+            assert!(parents.iter().all(|&p| p < self.beliefs.len()));
+            parents.sort_unstable();
+            parents.dedup();
+        }
         let id = if let Some(&id) = self.index.get(key) {
             id
         } else {
@@ -59,14 +68,16 @@ impl Knowledge {
             self.dependents.push(BTreeSet::new());
             id
         };
+        let belief = &mut self.beliefs[id];
+        belief.repetitions = belief.repetitions.saturating_add(1);
+        if belief.origins.contains(&origin) {
+            return id;
+        }
         if let Origin::Derived(ref parents) = origin {
-            assert!(parents.iter().all(|&p| p < self.beliefs.len()));
             for &parent in parents {
                 self.dependents[parent].insert(id);
             }
         }
-        let belief = &mut self.beliefs[id];
-        belief.repetitions = belief.repetitions.saturating_add(1);
         belief.origins.push(origin);
         self.invalidate_dependents(id);
         id
@@ -75,7 +86,12 @@ impl Knowledge {
     /// The caller must identify the underlying independent source, not a quotation.
     pub fn evidence(&mut self, id: usize, source: &str, strength: f32) {
         assert!(strength.is_finite() && (-1.0..=1.0).contains(&strength));
-        self.beliefs[id].evidence.insert(source.to_owned(), strength);
+        if self.beliefs[id].evidence.get(source) == Some(&strength) {
+            return;
+        }
+        self.beliefs[id]
+            .evidence
+            .insert(source.to_owned(), strength);
         self.invalidate_dependents(id);
     }
 
@@ -90,9 +106,12 @@ impl Knowledge {
             }
             let belief = &self.beliefs[node];
             for (source, &strength) in &belief.evidence {
-                sources.entry(source.clone()).and_modify(|old| {
-                    *old = old.min(strength);
-                }).or_insert(strength);
+                sources
+                    .entry(source.clone())
+                    .and_modify(|old| {
+                        *old = old.min(strength);
+                    })
+                    .or_insert(strength);
             }
             for origin in &belief.origins {
                 if let Origin::Derived(parents) = origin {

@@ -1,7 +1,41 @@
 # Genesis
 
-An experimental cognitive architecture in Rust.
+Эксперимент с ассоциативной памятью и обучением на потоке числовых сигналов.
+В этом прототипе Genesis прогнозирует одно число, запоминает ошибку и учится
+использовать контекст предыдущих событий. Всё работает локально на CPU.
 
-The project explores specialized trainable regions, non-verbal state exchange, episodic memory, reflection, consolidation, and learning from experience. These are engineering hypotheses, not claims of consciousness.
+## Запуск
 
-Implementation lives in feature branches until reviewed and tested.
+В каталоге проекта с установленным стабильным Rust выполните
+
+```sh
+cargo run --locked --release
+```
+
+Демонстрация девять раз предъявляет два признака вместе, затем показывает только
+один. В выводе видны извлечённый эпизод и активация второго признака. Затем одно
+внешнее измерение подтверждает связь, а исправление того же измерения её ослабляет.
+История оценки зависимого вывода проходит через 0,500, 0,731 и 0,269. Девять повторов
+сами по себе оставляют оценку на уровне 0,500.
+
+## Проверка и сравнение
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
+cargo run --locked --release --example stream -- --holdout
+cargo run --locked --release --example stream -- --holdout --linear
+```
+
+Для прогнозов без обучения есть `Brain::predict`. Для поступающих данных
+используйте `Brain::try_experience` или асинхронный интерфейс `runtime::spawn`.
+Входной вектор фиксированной длины и наблюдаемое значение должны лежать в
+диапазоне от −1 до 1. Названия событий используются для учёта происхождения.
+
+[Устройство памяти и обучения](docs/ARCHITECTURE.md) ·
+[Методика и результаты сравнения](docs/EVALUATION.md)
+
+Эпизоды и веса пока находятся в оперативной памяти. После завершения процесса они
+теряются. Здесь нет языковой модели, доступа к оборудованию или фоновой службы.
+Результаты измеряют способность к прогнозированию на конкретных задачах.

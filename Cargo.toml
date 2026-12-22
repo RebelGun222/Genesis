@@ -12,3 +12,6 @@ path = "src/lib.rs"
 [[bin]]
 name = "genesis"
 path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt", "sync"] }

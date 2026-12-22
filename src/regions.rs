@@ -18,7 +18,11 @@ pub struct Signal {
 
 impl Signal {
     pub fn new(source: RegionId, features: Vec<f32>, confidence: f32) -> Self {
-        Self { source, features, confidence: confidence.clamp(0.0, 1.0) }
+        Self {
+            source,
+            features,
+            confidence: confidence.clamp(0.0, 1.0),
+        }
     }
 }
 
@@ -38,10 +42,17 @@ pub struct AdaptiveRegion {
 impl AdaptiveRegion {
     pub fn new(id: RegionId, dimension: usize, learning_rate: f32) -> Self {
         assert!(dimension > 0);
-        Self { id, weights: vec![0.1; dimension], bias: 0.0, learning_rate }
+        Self {
+            id,
+            weights: vec![0.1; dimension],
+            bias: 0.0,
+            learning_rate,
+        }
     }
 
-    pub fn weights(&self) -> &[f32] { &self.weights }
+    pub fn weights(&self) -> &[f32] {
+        &self.weights
+    }
 
     /// Online learning of a simple linear response; no claim of biological fidelity.
     pub fn learn(&mut self, features: &[f32], target: f32) -> f32 {
@@ -57,12 +68,19 @@ impl AdaptiveRegion {
 
     pub fn score(&self, features: &[f32]) -> f32 {
         assert_eq!(features.len(), self.weights.len());
-        self.weights.iter().zip(features).map(|(w, x)| w * x).sum::<f32>() + self.bias
+        self.weights
+            .iter()
+            .zip(features)
+            .map(|(w, x)| w * x)
+            .sum::<f32>()
+            + self.bias
     }
 }
 
 impl Region for AdaptiveRegion {
-    fn id(&self) -> RegionId { self.id }
+    fn id(&self) -> RegionId {
+        self.id
+    }
 
     fn process(&mut self, input: &[Signal]) -> Signal {
         let dim = self.weights.len();
@@ -75,7 +93,9 @@ impl Region for AdaptiveRegion {
             count += signal.confidence;
         }
         if count > 0.0 {
-            for x in &mut features { *x /= count; }
+            for x in &mut features {
+                *x /= count;
+            }
         }
         let activation = self.score(&features).tanh();
         Signal::new(self.id, vec![activation; dim], 1.0)
