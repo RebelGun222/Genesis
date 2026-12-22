@@ -1,0 +1,14 @@
+[package]
+name = "genesis"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Experimental cognitive architecture with interacting regions, experience and reflective memory"
+
+[lib]
+name = "genesis"
+path = "src/lib.rs"
+
+[[bin]]
+name = "genesis"
+path = "src/main.rs"

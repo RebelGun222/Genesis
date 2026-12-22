@@ -1,0 +1,87 @@
+//! Episodic storage with accessibility decay. Decay never deletes source records.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome { Success, Failure, Unknown }
+
+#[derive(Debug, Clone)]
+pub struct Episode {
+    pub id: u64,
+    pub event: String,
+    pub features: Vec<f32>,
+    pub expectation: f32,
+    pub observation: f32,
+    pub outcome: Outcome,
+    pub importance: f32,
+    pub repetitions: u32,
+    pub last_access_tick: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct Memory {
+    episodes: Vec<Episode>,
+    tick: u64,
+}
+
+impl Memory {
+    pub fn new() -> Self { Self::default() }
+
+    pub fn record(&mut self, event: impl Into<String>, features: Vec<f32>, expectation: f32, observation: f32, outcome: Outcome) -> u64 {
+        self.tick += 1;
+        let id = self.tick;
+        self.episodes.push(Episode {
+            id, event: event.into(), features, expectation, observation, outcome,
+            importance: (observation - expectation).abs().clamp(0.0, 1.0),
+            repetitions: 1, last_access_tick: self.tick,
+        });
+        id
+    }
+
+    pub fn advance(&mut self, ticks: u64) {
+        self.tick = self.tick.saturating_add(ticks);
+    }
+
+    pub fn accessibility(&self, episode: &Episode) -> f32 {
+        let age = self.tick.saturating_sub(episode.last_access_tick) as f32;
+        let stability = 10.0 * (episode.repetitions as f32).sqrt();
+        let retention = (-age / stability).exp();
+        let priority = 0.4 + 0.6 * episode.importance;
+        (retention * priority).clamp(0.0, 1.0)
+    }
+
+    pub fn retrieve(&mut self, id: u64) -> Option<&Episode> {
+        self.tick += 1;
+        let episode = self.episodes.iter_mut().find(|e| e.id == id)?;
+        episode.repetitions = episode.repetitions.saturating_add(1);
+        episode.last_access_tick = self.tick;
+        Some(episode)
+    }
+
+    pub fn episodes(&self) -> &[Episode] { &self.episodes }
+    pub fn tick(&self) -> u64 { self.tick }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn decay_does_not_erase_events() {
+        let mut mem = Memory::new();
+        let id = mem.record("first", vec![0.1], 0.0, 1.0, Outcome::Success);
+        let initial = mem.accessibility(&mem.episodes()[0]);
+        mem.advance(200);
+        let faded = mem.accessibility(&mem.episodes()[0]);
+        assert!(faded < initial);
+        assert_eq!(mem.episodes().len(), 1);
+        assert!(mem.retrieve(id).is_some());
+        assert!(mem.accessibility(&mem.episodes()[0]) > faded);
+    }
+    #[test]
+    fn repetition_reinforces_retrieval() {
+        let mut mem = Memory::new();
+        let id = mem.record("test", vec![1.0], 0.0, 1.0, Outcome::Unknown);
+        mem.advance(30);
+        let before = mem.accessibility(&mem.episodes()[0]);
+        mem.retrieve(id);
+        assert!(mem.accessibility(&mem.episodes()[0]) > before);
+    }
+}
