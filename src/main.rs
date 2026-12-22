@@ -5,7 +5,8 @@ use std::process::ExitCode;
 const USAGE: &str = "genesis                                      demo in data/demo.sqlite3
 genesis --state PATH observe EVENT TARGET X1 [X2 ...]
 genesis --state PATH predict X1 [X2 ...]
-genesis --state PATH inspect";
+genesis --state PATH recall X1 [X2 ...]
+genesis --state PATH inspect | verify | rest | idle | reviews | review EPISODE_ID";
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -32,7 +33,9 @@ fn numbers(args: &[String]) -> Result<Vec<f32>> {
 }
 
 fn run() -> Result<()> {
-    let rt = tokio::runtime::Builder::new_current_thread().build()?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
     let args: Vec<_> = std::env::args_os()
         .skip(1)
         .map(|a| a.into_string().map_err(|_| "arguments must be Unicode"))
@@ -45,10 +48,63 @@ fn run() -> Result<()> {
         [help] if help == "--help" || help == "-h" => println!("{USAGE}"),
         [flag, path, cmd, rest @ ..] if flag == "--state" && !path.is_empty() => {
             match cmd.as_str() {
-                "inspect" if rest.is_empty() => summary(&storage::load(path)?),
+                "inspect" if rest.is_empty() => summary(&storage::load_active(path)?),
+                "verify" if rest.is_empty() => summary(&storage::load(path)?),
+                "recall" if !rest.is_empty() => {
+                    if let Some(hit) = storage::search(path, &numbers(rest)?)? {
+                        println!(
+                            "episode={} event={:?} similarity={} outcome={:?}",
+                            hit.episode.id, hit.episode.event, hit.similarity, hit.episode.outcome
+                        );
+                    } else {
+                        println!("no match");
+                    }
+                }
+                "review" if rest.len() == 1 => {
+                    if let Some(review) = storage::review(path, rest[0].parse()?)? {
+                        print_review(&review);
+                    } else {
+                        println!("not reviewed");
+                    }
+                }
+                "rest" | "idle" | "reviews" if rest.is_empty() => {
+                    if cmd != "reviews" {
+                        let dim = storage::load_active(path)?.dimension();
+                        rt.block_on(async {
+                            let (tx, worker) = if cmd == "idle" {
+                                runtime::spawn_consolidating(
+                                    path,
+                                    dim,
+                                    8,
+                                    std::time::Duration::from_secs(2),
+                                )
+                                .await?
+                            } else {
+                                runtime::spawn_persistent(path, dim, 8).await?
+                            };
+                            if cmd == "idle" {
+                                println!("Consolidating while idle. Press Enter to stop.");
+                                tokio::task::spawn_blocking(|| {
+                                    std::io::stdin().read_line(&mut String::new())
+                                })
+                                .await??;
+                            } else {
+                                println!("new_reviews={}", tx.consolidate().await?.len());
+                            }
+                            drop(tx);
+                            worker.await??;
+                            Ok::<_, Box<dyn std::error::Error>>(())
+                        })?;
+                    }
+                    let (count, reviews) = storage::reviews(path)?;
+                    println!("reviewed={count}");
+                    for review in reviews {
+                        print_review(&review);
+                    }
+                }
                 "predict" if !rest.is_empty() => {
                     let x = numbers(rest)?;
-                    let y = storage::load(path)?.predict(&x)?;
+                    let y = storage::load_active(path)?.predict(&x)?;
                     println!("prediction={y}");
                 }
                 "observe" if rest.len() >= 3 => {
@@ -62,8 +118,8 @@ fn run() -> Result<()> {
                         drop(tx);
                         let brain = worker.await??;
                         println!(
-                            "episode={} prediction={} error={}",
-                            r.episode_id, r.prediction, r.error
+                            "episode={} prediction={} error={} recalled={:?}",
+                            r.episode_id, r.prediction, r.error, r.recalled
                         );
                         summary(&brain);
                         Ok::<(), Box<dyn std::error::Error>>(())
@@ -77,13 +133,25 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+fn print_review(review: &genesis::consolidation::Review) {
+    println!(
+        "episode={} abs_error_then={:.6} abs_error_now={:.6} related={:?} revision={}",
+        review.episode_id,
+        review.original_abs_error,
+        review.current_abs_error,
+        review.related_episode,
+        review.revision
+    );
+}
+
 fn summary(brain: &Brain) {
     println!(
-        "dimension={} episodes={} tick={} beliefs={}",
+        "dimension={} episodes={} tick={} beliefs={} resident={}",
         brain.dimension(),
-        brain.memory().episodes().len(),
+        brain.memory().total(),
         brain.memory().tick(),
-        brain.knowledge().beliefs().len()
+        brain.knowledge().beliefs().len(),
+        brain.memory().resident()
     );
 }
 

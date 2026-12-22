@@ -1,8 +1,11 @@
 use crate::association::Network;
+use crate::consolidation::{key, similarity, Index, Review};
 use crate::delta::{salient, Predictor, Readout};
 use crate::knowledge::{Knowledge, Origin};
+use crate::memory::{Episode, WINDOW};
 use crate::memory::{Memory, Outcome};
 use crate::regions::{RegionId, Signal};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone)]
 pub struct BrainReport {
@@ -54,6 +57,7 @@ pub(crate) struct Model {
 
 pub struct Brain {
     pub(crate) model: Model,
+    pub(crate) index: Index,
     pub(crate) memory: Memory,
     pub(crate) knowledge: Knowledge,
 }
@@ -69,6 +73,7 @@ impl Brain {
     pub fn new(dimension: usize) -> Self {
         assert!(dimension > 0);
         Self {
+            index: Index::new(dimension),
             model: Model {
                 predictor: Predictor::new(dimension),
                 associations: Network::new(dimension),
@@ -88,14 +93,24 @@ impl Brain {
         dim > 0 && self.model.predictor.restore_buffers(dim) && self.model.associations.valid(dim)
     }
 
-    pub(crate) fn valid_recall_index(&self) -> bool {
-        let mut recent = vec![None; self.dimension()];
-        for (slot, episode) in self.memory.episodes().iter().enumerate() {
-            for i in salient(&episode.features) {
-                recent[i] = Some(slot);
-            }
+    pub(crate) fn pinned_slots(&self) -> BTreeSet<usize> {
+        self.model
+            .recent
+            .iter()
+            .flatten()
+            .copied()
+            .chain(self.index.slots())
+            .collect()
+    }
+
+    pub(crate) fn recent(&self) -> &[Option<usize>] {
+        &self.model.recent
+    }
+
+    pub(crate) fn trim(&mut self) {
+        if self.memory.episodes().len() > WINDOW {
+            self.memory.trim(&self.pinned_slots());
         }
-        self.model.recent == recent
     }
 
     pub fn memory(&self) -> &Memory {
@@ -111,38 +126,64 @@ impl Brain {
         &mut self.knowledge
     }
 
-    fn recall(&self, input: &[f32], cues: &[usize]) -> (Option<usize>, f32) {
-        let energy: f32 = input.iter().map(|x| x * x).sum();
-        let mut best = 0.0;
-        let mut recalled = (None, 0.0);
-        for &i in cues {
-            let Some(slot) = self.model.recent[i] else {
-                continue;
-            };
-            let episode = &self.memory.episodes()[slot];
-            let mut product = 0.0;
-            let mut stored_energy = 0.0;
-            for (x, y) in input.iter().zip(&episode.features) {
-                product += x * y;
-                stored_energy += y * y;
+    fn recall(&self, input: &[f32], cues: &[usize], exclude: Option<&str>) -> (Option<usize>, f32) {
+        let mut best = 0.;
+        let mut recalled = (None, 0.);
+        // Prefer normal short-term recall. On a miss, the first example, largest
+        // surprise and latest success offer independent routes back to older data.
+        for deep in [false, true] {
+            for &i in cues {
+                let latest = self.model.recent[i].filter(|_| !deep);
+                let anchors = self.index.candidates(key(i, input[i])).filter(|_| deep);
+                for slot in latest.into_iter().chain(anchors) {
+                    let Some(episode) = self.memory.at(slot) else {
+                        continue;
+                    };
+                    if exclude == Some(episode.event.as_str()) {
+                        continue;
+                    }
+                    let sim = similarity(input, &episode.features);
+                    if sim < if deep { 0.75 } else { 0.6 } {
+                        continue;
+                    }
+                    let trust = episode
+                        .belief_id
+                        .map_or(1.0, |id| 2. * self.knowledge.beliefs()[id].confidence);
+                    let mut access = self.memory.accessibility(episode);
+                    if sim >= 0.75 && self.memory.total() - slot > WINDOW {
+                        // Recognition by a strong cue survives even after passive decay.
+                        access = access.max(0.1 * (0.4 + 0.6 * episode.importance));
+                    }
+                    let relevance = sim * access * trust;
+                    if relevance > best {
+                        best = relevance;
+                        recalled = (Some(slot), episode.observation * relevance);
+                    }
+                }
             }
-            let scale = (energy * stored_energy).sqrt();
-            if scale <= f32::EPSILON {
-                continue;
-            }
-            let similarity = (product / scale).clamp(-1., 1.);
-            // The archive remains intact. Independent corrections can attenuate
-            // the influence of a previously recalled event on future predictions.
-            let trust = episode
-                .belief_id
-                .map_or(1.0, |id| 2.0 * self.knowledge.beliefs()[id].confidence);
-            let relevance = similarity * self.memory.accessibility(episode) * trust;
-            if similarity >= 0.6 && relevance > best {
-                best = relevance;
-                recalled = (Some(slot), episode.observation * relevance);
+            if recalled.0.is_some() {
+                break;
             }
         }
         recalled
+    }
+
+    /// Re-evaluate without training, rehearsal, or using the same event as its own cue.
+    pub(crate) fn review(&mut self, e: &Episode, revision: i64) -> Review {
+        let cues = salient(&e.features);
+        let spread = self.model.associations.spread(&e.features, &cues);
+        let (_, value) = self.recall(&e.features, &cues, Some(&e.event));
+        let current = self
+            .model
+            .predictor
+            .read(&e.features, &cues, &spread, value);
+        Review {
+            episode_id: e.id,
+            revision,
+            original_abs_error: (e.observation - e.expectation).abs(),
+            current_abs_error: (e.observation - current.value).abs(),
+            related_episode: None,
+        }
     }
 
     fn probe(&mut self, sensory: &[f32]) -> Result<Probe, InputError> {
@@ -152,7 +193,7 @@ impl Brain {
         validate(sensory)?;
         let cues = salient(sensory);
         let spread = self.model.associations.spread(sensory, &cues);
-        let (recalled, value) = self.recall(sensory, &cues);
+        let (recalled, value) = self.recall(sensory, &cues, None);
         let forecast = self.model.predictor.read(sensory, &cues, &spread, value);
         Ok(Probe {
             forecast,
@@ -209,15 +250,22 @@ impl Brain {
         } else {
             Outcome::Failure
         };
-        let slot = self.memory.episodes().len();
+        let slot = self.memory.total();
         let episode_id =
             self.memory
                 .record(event, sensory.to_vec(), prediction, observation, outcome);
         self.memory.annotate_last(belief_id, &hypotheses);
+        self.index
+            .observe(slot, self.memory.at(slot).unwrap(), &cues);
         for i in cues {
             self.model.recent[i] = Some(slot);
         }
 
+        // The persistent writer trims only after the transaction, so a
+        // recalled, newly evicted slot is still available for the dirty write.
+        if self.memory.dirty.is_none() && self.memory.bounded {
+            self.trim();
+        }
         let signals = vec![
             Signal::new(RegionId::Perception, sensory.to_vec(), 1.),
             Signal::new(RegionId::Association, spread, 1.),

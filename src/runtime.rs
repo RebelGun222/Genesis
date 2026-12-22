@@ -1,9 +1,11 @@
 //! Single-writer asynchronous driver for an ordered online learner.
+use crate::consolidation::Review;
 use crate::{
     storage::{Error, Store},
     Brain, BrainReport, InputError, Origin,
 };
 use std::path::Path;
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
@@ -25,6 +27,7 @@ enum Request {
         strength: f32,
         result: oneshot::Sender<Result<(), SubmitError>>,
     },
+    Consolidate(oneshot::Sender<Result<Vec<Review>, SubmitError>>),
     Flush(oneshot::Sender<()>),
 }
 
@@ -39,6 +42,8 @@ pub enum SubmitError {
     Storage(String),
     #[error(transparent)]
     Invalid(InputError),
+    #[error("consolidation requires a persistent archive")]
+    NoArchive,
     #[error("invalid evidence")]
     InvalidEvidence,
     #[error("unknown belief")]
@@ -98,6 +103,11 @@ impl Sender {
             result,
         })
         .await?
+    }
+
+    /// Review at most one batch, without inserting new observations.
+    pub async fn consolidate(&self) -> Result<Vec<Review>, SubmitError> {
+        self.submit(Request::Consolidate).await?
     }
 
     /// Wait until all revisions triggered by previous requests have been applied.
@@ -200,6 +210,22 @@ fn dispatch(request: Request, brain: &mut Brain, store: Option<&mut Store>) -> R
             };
             finish(answer, result, brain, store)
         }
+        Request::Consolidate(reply) => {
+            let Some(db) = store else {
+                let _ = reply.send(Err(SubmitError::NoArchive));
+                return Ok(());
+            };
+            match db.consolidate(brain) {
+                Ok(reports) => {
+                    let _ = reply.send(Ok(reports));
+                }
+                Err(error) => {
+                    let _ = reply.send(Err(SubmitError::Storage(error.to_string())));
+                    return Err(error);
+                }
+            }
+            Ok(())
+        }
         Request::Flush(done) => {
             let _ = done.send(());
             Ok(())
@@ -215,15 +241,58 @@ pub async fn spawn_persistent(
     dimension: usize,
     capacity: usize,
 ) -> Result<(Sender, JoinHandle<Result<Brain, Error>>), Error> {
+    open_queue(path.as_ref(), dimension, capacity, None).await
+}
+
+/// With a Tokio timer enabled, review a batch after each quiet interval. Once
+/// caught up the task sleeps until new traffic. Closing all senders stops it.
+pub async fn spawn_consolidating(
+    path: impl AsRef<Path>,
+    dimension: usize,
+    capacity: usize,
+    quiet: Duration,
+) -> Result<(Sender, JoinHandle<Result<Brain, Error>>), Error> {
+    if quiet.is_zero() {
+        return Err(Error::Invalid("zero idle interval"));
+    }
+    open_queue(path.as_ref(), dimension, capacity, Some(quiet)).await
+}
+
+async fn open_queue(
+    path: &Path,
+    dimension: usize,
+    capacity: usize,
+    quiet: Option<Duration>,
+) -> Result<(Sender, JoinHandle<Result<Brain, Error>>), Error> {
     if capacity == 0 {
         return Err(Error::Invalid("zero queue capacity"));
     }
-    let path = path.as_ref().to_owned();
+    let path = path.to_owned();
     let mut state = tokio::task::spawn_blocking(move || Store::open(&path, dimension)).await??;
     let (tx, mut rx) = mpsc::channel::<Request>(capacity);
     let task = tokio::spawn(async move {
-        while let Some(request) = rx.recv().await {
-            // Transfer ownership only. No cloning of the brain or blocking the executor on disk I/O.
+        let mut pending = state.1.memory.total() > 0;
+        loop {
+            let request = if let Some(delay) = quiet.filter(|_| pending) {
+                match tokio::time::timeout(delay, rx.recv()).await {
+                    Ok(request) => request,
+                    Err(_) => {
+                        (state, pending) = tokio::task::spawn_blocking(move || {
+                            let (db, brain) = &mut state;
+                            let more = db.consolidate(brain)?.len() == crate::storage::REVIEW_BATCH;
+                            Ok::<_, Error>((state, more))
+                        })
+                        .await??;
+                        continue;
+                    }
+                }
+            } else {
+                rx.recv().await
+            };
+            let Some(request) = request else {
+                break;
+            };
+            pending |= matches!(request, Request::Observe { .. });
             state = tokio::task::spawn_blocking(move || {
                 let (store, brain) = &mut state;
                 dispatch(request, brain, Some(store))?;

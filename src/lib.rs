@@ -1,5 +1,6 @@
 pub mod association;
 pub mod brain;
+pub mod consolidation;
 mod delta;
 pub mod knowledge;
 pub mod memory;

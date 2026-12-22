@@ -1,5 +1,9 @@
 //! Episodic storage with accessibility decay. Decay never deletes source records.
 
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const WINDOW: usize = 64;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Outcome {
     Success,
@@ -25,7 +29,11 @@ pub struct Episode {
 #[derive(Debug, Default)]
 pub struct Memory {
     pub(crate) episodes: Vec<Episode>,
-    pub(crate) dirty: Option<std::collections::BTreeSet<usize>>,
+    pub(crate) dirty: Option<BTreeSet<usize>>,
+    // Slots in SQLite are absolute, even as the active window advances.
+    pub(crate) bounded: bool,
+    pub(crate) base: usize,
+    pub(crate) pinned: BTreeMap<usize, Episode>,
     tick: u64,
 }
 
@@ -45,7 +53,7 @@ impl Memory {
         self.tick += 1;
         let id = self.tick;
         if let Some(dirty) = self.dirty.as_mut() {
-            dirty.insert(self.episodes.len());
+            dirty.insert(self.base + self.episodes.len());
         }
         self.episodes.push(Episode {
             id,
@@ -82,8 +90,18 @@ impl Memory {
     }
 
     pub fn retrieve(&mut self, id: u64) -> Option<&Episode> {
-        let index = self.episodes.binary_search_by_key(&id, |e| e.id).ok()?;
-        Some(self.rehearse(index))
+        let slot = self
+            .episodes
+            .binary_search_by_key(&id, |e| e.id)
+            .ok()
+            .map(|i| self.base + i)
+            .or_else(|| {
+                self.pinned
+                    .iter()
+                    .find(|(_, e)| e.id == id)
+                    .map(|(&s, _)| s)
+            })?;
+        Some(self.rehearse(slot))
     }
 
     pub(crate) fn rehearse(&mut self, index: usize) -> &Episode {
@@ -91,12 +109,51 @@ impl Memory {
         if let Some(dirty) = self.dirty.as_mut() {
             dirty.insert(index);
         }
-        let episode = &mut self.episodes[index];
+        let episode = if index < self.base {
+            self.pinned
+                .get_mut(&index)
+                .expect("recalled slot is resident")
+        } else {
+            &mut self.episodes[index - self.base]
+        };
         episode.repetitions = episode.repetitions.saturating_add(1);
         episode.last_access_tick = self.tick;
         episode
     }
 
+    pub fn total(&self) -> usize {
+        self.base + self.episodes.len()
+    }
+
+    pub fn resident(&self) -> usize {
+        self.episodes.len() + self.pinned.len()
+    }
+
+    pub(crate) fn at(&self, slot: usize) -> Option<&Episode> {
+        if slot < self.base {
+            self.pinned.get(&slot)
+        } else {
+            self.episodes.get(slot - self.base)
+        }
+    }
+
+    pub(crate) fn trim(&mut self, keep: &BTreeSet<usize>) {
+        self.pinned.retain(|slot, _| keep.contains(slot));
+        let drop_count = self.episodes.len().saturating_sub(WINDOW);
+        for (offset, e) in self.episodes.drain(..drop_count).enumerate() {
+            let slot = self.base + offset;
+            if keep.contains(&slot) {
+                self.pinned.insert(slot, e);
+            }
+        }
+        self.base += drop_count;
+        // A legacy archive should not leave a large allocation behind.
+        if self.episodes.capacity() > 4 * WINDOW {
+            self.episodes.shrink_to(WINDOW * 2);
+        }
+    }
+
+    /// Chronological window in active mode. For the entire history use storage::load.
     pub fn episodes(&self) -> &[Episode] {
         &self.episodes
     }
