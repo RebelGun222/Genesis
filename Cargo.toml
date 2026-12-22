@@ -1,0 +1,25 @@
+[package]
+name = "genesis"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Experimental cognitive architecture with interacting regions, experience and reflective memory"
+
+[lib]
+name = "genesis"
+path = "src/lib.rs"
+
+[[bin]]
+name = "genesis"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+crc32fast = "1"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"

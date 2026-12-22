@@ -1,0 +1,190 @@
+use genesis::{runtime, storage, Brain};
+use std::path::Path;
+use std::process::ExitCode;
+
+const USAGE: &str = "genesis                                      demo in data/demo.sqlite3
+genesis --state PATH observe EVENT TARGET X1 [X2 ...]
+genesis --state PATH predict X1 [X2 ...]
+genesis --state PATH recall X1 [X2 ...]
+genesis --state PATH inspect | verify | rest | idle | reviews | review EPISODE_ID";
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Genesis: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn numbers(args: &[String]) -> Result<Vec<f32>> {
+    args.iter()
+        .map(|s| {
+            let v = s.parse::<f32>()?;
+            if !(-1.0..=1.0).contains(&v) {
+                return Err("numbers must be finite and in [-1,1]".into());
+            }
+            Ok(v)
+        })
+        .collect()
+}
+
+fn run() -> Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
+    let args: Vec<_> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.into_string().map_err(|_| "arguments must be Unicode"))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    match args.as_slice() {
+        [] => {
+            std::fs::create_dir_all("data")?;
+            rt.block_on(demo(Path::new("data/demo.sqlite3")))?;
+        }
+        [help] if help == "--help" || help == "-h" => println!("{USAGE}"),
+        [flag, path, cmd, rest @ ..] if flag == "--state" && !path.is_empty() => {
+            match cmd.as_str() {
+                "inspect" if rest.is_empty() => summary(&storage::load_active(path)?),
+                "verify" if rest.is_empty() => summary(&storage::load(path)?),
+                "recall" if !rest.is_empty() => {
+                    if let Some(hit) = storage::search(path, &numbers(rest)?)? {
+                        println!(
+                            "episode={} event={:?} similarity={} outcome={:?}",
+                            hit.episode.id, hit.episode.event, hit.similarity, hit.episode.outcome
+                        );
+                    } else {
+                        println!("no match");
+                    }
+                }
+                "review" if rest.len() == 1 => {
+                    if let Some(review) = storage::review(path, rest[0].parse()?)? {
+                        print_review(&review);
+                    } else {
+                        println!("not reviewed");
+                    }
+                }
+                "rest" | "idle" | "reviews" if rest.is_empty() => {
+                    if cmd != "reviews" {
+                        let dim = storage::load_active(path)?.dimension();
+                        rt.block_on(async {
+                            let (tx, worker) = if cmd == "idle" {
+                                runtime::spawn_consolidating(
+                                    path,
+                                    dim,
+                                    8,
+                                    std::time::Duration::from_secs(2),
+                                )
+                                .await?
+                            } else {
+                                runtime::spawn_persistent(path, dim, 8).await?
+                            };
+                            if cmd == "idle" {
+                                println!("Consolidating while idle. Press Enter to stop.");
+                                tokio::task::spawn_blocking(|| {
+                                    std::io::stdin().read_line(&mut String::new())
+                                })
+                                .await??;
+                            } else {
+                                println!("new_reviews={}", tx.consolidate().await?.len());
+                            }
+                            drop(tx);
+                            worker.await??;
+                            Ok::<_, Box<dyn std::error::Error>>(())
+                        })?;
+                    }
+                    let (count, reviews) = storage::reviews(path)?;
+                    println!("reviewed={count}");
+                    for review in reviews {
+                        print_review(&review);
+                    }
+                }
+                "predict" if !rest.is_empty() => {
+                    let x = numbers(rest)?;
+                    let y = storage::load_active(path)?.predict(&x)?;
+                    println!("prediction={y}");
+                }
+                "observe" if rest.len() >= 3 => {
+                    let event = rest[0].clone();
+                    let values = numbers(&rest[1..])?;
+                    let target = values[0];
+                    let x = values[1..].to_vec();
+                    rt.block_on(async {
+                        let (tx, worker) = runtime::spawn_persistent(path, x.len(), 8).await?;
+                        let r = tx.observe(event, x, target).await?;
+                        drop(tx);
+                        let brain = worker.await??;
+                        println!(
+                            "episode={} prediction={} error={} recalled={:?}",
+                            r.episode_id, r.prediction, r.error, r.recalled
+                        );
+                        summary(&brain);
+                        Ok::<(), Box<dyn std::error::Error>>(())
+                    })?;
+                }
+                _ => return Err(USAGE.into()),
+            }
+        }
+        _ => return Err(USAGE.into()),
+    }
+    Ok(())
+}
+
+fn print_review(review: &genesis::consolidation::Review) {
+    println!(
+        "episode={} abs_error_then={:.6} abs_error_now={:.6} related={:?} revision={}",
+        review.episode_id,
+        review.original_abs_error,
+        review.current_abs_error,
+        review.related_episode,
+        review.revision
+    );
+}
+
+fn summary(brain: &Brain) {
+    println!(
+        "dimension={} episodes={} tick={} beliefs={} resident={}",
+        brain.dimension(),
+        brain.memory().total(),
+        brain.memory().tick(),
+        brain.knowledge().beliefs().len(),
+        brain.memory().resident()
+    );
+}
+
+async fn demo(path: &Path) -> Result<()> {
+    let (tx, worker) = runtime::spawn_persistent(path, 3, 8).await?;
+    let first = tx
+        .observe("rain + clouds".into(), vec![1., 1., 0.], 0.8)
+        .await?;
+    let pair = first.hypotheses[0];
+    let child = tx.derive("forecast candidate".into(), vec![pair]).await?;
+    for _ in 0..8 {
+        tx.observe("rain + clouds".into(), vec![1., 1., 0.], 0.8)
+            .await?;
+    }
+    let probe = tx.observe("rain".into(), vec![1., 0., 0.], 0.6).await?;
+    println!(
+        "state={} first_prediction={:.6} recall={:?} association={:.3}",
+        path.display(),
+        first.prediction,
+        probe.recalled,
+        probe.signals[1].features[1]
+    );
+    tx.evidence(pair, "station-1".into(), 1.).await?;
+    tx.evidence(pair, "station-1".into(), -1.).await?;
+    drop(tx);
+    let brain = worker.await??;
+    let beliefs = brain.knowledge().beliefs();
+    let history = &beliefs[child].history;
+    println!(
+        "coactivations={} recent_scores={:?}",
+        beliefs[pair].repetitions,
+        &history[history.len().saturating_sub(3)..]
+    );
+    summary(&brain);
+    Ok(())
+}
