@@ -1,3 +1,4 @@
+pub mod association;
 pub mod brain;
 pub mod memory;
 pub mod regions;
