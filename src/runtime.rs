@@ -1,5 +1,6 @@
 //! Single-writer asynchronous driver for an ordered online learner.
 use crate::consolidation::Review;
+use crate::motivation::{Choice, ChoiceError, MAX_TOPICS};
 use crate::{
     storage::{Error, Store},
     Brain, BrainReport, InputError, Origin,
@@ -10,6 +11,10 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 enum Request {
+    Choose {
+        topics: Vec<String>,
+        result: oneshot::Sender<Result<Choice, SubmitError>>,
+    },
     Observe {
         event: String,
         input: Vec<f32>,
@@ -36,6 +41,8 @@ pub struct Sender(mpsc::Sender<Request>);
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SubmitError {
+    #[error(transparent)]
+    Choice(#[from] ChoiceError),
     #[error("worker closed")]
     Closed,
     #[error("could not save state: {0}")]
@@ -105,6 +112,16 @@ impl Sender {
         .await?
     }
 
+    /// Rank candidate event keys in queue order. The selected label is supplied
+    /// later by the caller through observe, only when it has actually been obtained.
+    pub async fn choose(&self, topics: Vec<String>) -> Result<Choice, SubmitError> {
+        if topics.is_empty() || topics.len() > MAX_TOPICS {
+            return Err(ChoiceError::Size.into());
+        }
+        self.submit(|result| Request::Choose { topics, result })
+            .await?
+    }
+
     /// Review at most one batch, without inserting new observations.
     pub async fn consolidate(&self) -> Result<Vec<Review>, SubmitError> {
         self.submit(Request::Consolidate).await?
@@ -169,6 +186,11 @@ fn finish<T>(
 fn dispatch(request: Request, brain: &mut Brain, store: Option<&mut Store>) -> Result<(), Error> {
     let count = brain.knowledge().beliefs().len();
     match request {
+        Request::Choose { topics, result } => {
+            let names: Vec<_> = topics.iter().map(String::as_str).collect();
+            let _ = result.send(brain.choose(&names).map_err(SubmitError::Choice));
+            Ok(())
+        }
         Request::Observe {
             event,
             input,
