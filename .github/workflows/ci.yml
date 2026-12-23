@@ -32,3 +32,5 @@ jobs:
         run: cargo run --locked
       - name: Online evaluation
         run: cargo run --locked --release --example stream -- --holdout
+      - name: Intrinsic task selection evaluation
+        run: cargo run --locked --release --example curriculum -- --holdout

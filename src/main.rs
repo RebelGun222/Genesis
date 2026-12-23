@@ -6,6 +6,7 @@ const USAGE: &str = "genesis                                      demo in data/d
 genesis --state PATH observe EVENT TARGET X1 [X2 ...]
 genesis --state PATH predict X1 [X2 ...]
 genesis --state PATH recall X1 [X2 ...]
+genesis --state PATH focus [TOPIC ...] | audit
 genesis --state PATH inspect | verify | rest | idle | reviews | review EPISODE_ID";
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -48,6 +49,31 @@ fn run() -> Result<()> {
         [help] if help == "--help" || help == "-h" => println!("{USAGE}"),
         [flag, path, cmd, rest @ ..] if flag == "--state" && !path.is_empty() => {
             match cmd.as_str() {
+                "focus" => {
+                    let brain = storage::load_active(path)?;
+                    let choice = if rest.is_empty() {
+                        brain.focus()
+                    } else {
+                        let topics: Vec<_> = rest.iter().map(String::as_str).collect();
+                        Some(brain.choose(&topics)?)
+                    };
+                    if let Some(c) = choice {
+                        print_choice(&c);
+                    } else {
+                        println!("no topics");
+                    }
+                }
+                "audit" if rest.is_empty() => {
+                    if let Some(a) = storage::last_audit(path)? {
+                        print_choice(&a.choice);
+                        println!(
+                            "revision={} episode={} counterexample={:?} gap={:.4}",
+                            a.revision, a.episode, a.counterexample, a.gap
+                        );
+                    } else {
+                        println!("no audit");
+                    }
+                }
                 "inspect" if rest.is_empty() => summary(&storage::load_active(path)?),
                 "verify" if rest.is_empty() => summary(&storage::load(path)?),
                 "recall" if !rest.is_empty() => {
@@ -131,6 +157,13 @@ fn run() -> Result<()> {
         _ => return Err(USAGE.into()),
     }
     Ok(())
+}
+
+fn print_choice(c: &genesis::motivation::Choice) {
+    println!(
+        "topic={:?} drive={:?} overdue={} scores={:.3?} gates={:.3?}",
+        c.topic, c.drive, c.overdue, c.scores, c.gates
+    );
 }
 
 fn print_review(review: &genesis::consolidation::Review) {

@@ -5,6 +5,7 @@ use crate::{
     consolidation::{key, similarity, Index, Review},
     delta::salient,
     memory::WINDOW,
+    motivation::Audit,
     Belief, Brain, Episode, Knowledge, Memory,
 };
 use rusqlite::{params, Connection, OpenFlags, Transaction, TransactionBehavior};
@@ -15,6 +16,7 @@ use std::path::Path;
 const APP: i32 = 0x47454e53; // GENS
 const VERSION: i32 = 2;
 const REVIEW: i64 = 3;
+const AUDIT: i64 = 4;
 const ARCHIVE_SCHEMA: &str = "
     CREATE TABLE cues(cue INTEGER NOT NULL,slot INTEGER NOT NULL,
                       PRIMARY KEY(cue,slot)) WITHOUT ROWID;
@@ -558,6 +560,7 @@ impl Store {
         }
         let end = brain.memory.total().min(start.saturating_add(REVIEW_BATCH));
         let mut reviews = Vec::new();
+        let mut batch = Vec::new();
         for slot in start..end {
             let episode = read_episode(&tx, slot, brain)?;
             let mut report = brain.review(&episode, revision);
@@ -572,7 +575,22 @@ impl Store {
                     checksum(REVIEW, slot as i64, &data)
                 ],
             )?;
+            batch.push(episode);
             reviews.push(report);
+        }
+        if let Some(audit) = brain.audit(&batch, revision) {
+            // Optional extension: old v2 readers ignore it, old databases open
+            // without any schema writes until a review actually takes place.
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS focus_v1(
+                id INTEGER PRIMARY KEY CHECK(id=1), data BLOB NOT NULL, crc INTEGER NOT NULL)",
+            )?;
+            let data = encode(&audit)?;
+            tx.execute(
+                "INSERT INTO focus_v1 VALUES(1,?1,?2)
+                ON CONFLICT(id) DO UPDATE SET data=excluded.data,crc=excluded.crc",
+                params![&data, checksum(AUDIT, 1, &data)],
+            )?;
         }
         tx.commit()?;
         Ok(reviews)
@@ -632,7 +650,52 @@ pub fn review(path: impl AsRef<Path>, id: u64) -> Result<Option<Review>> {
     })
 }
 
+/// Latest extra check, separate from observations, beliefs and model weights.
+pub fn last_audit(path: impl AsRef<Path>) -> Result<Option<Audit>> {
+    snapshot(path.as_ref(), |tx| {
+        check_format(tx)?;
+        read_audit(tx)
+    })
+}
+
+fn read_audit(tx: &Transaction<'_>) -> Result<Option<Audit>> {
+    let present: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='focus_v1')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !present {
+        return Ok(None);
+    }
+    let (data, crc): (Vec<u8>, u32) =
+        tx.query_row("SELECT data,crc FROM focus_v1 WHERE id=1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+    if checksum(AUDIT, 1, &data) != crc {
+        return Err(Error::Invalid("audit checksum"));
+    }
+    Ok(Some(decode(&data)?))
+}
+
 fn verify_archive(tx: &Transaction<'_>, brain: &Brain, revision: i64) -> Result<()> {
+    if let Some(audit) = read_audit(tx)? {
+        let find = |id| {
+            brain
+                .memory
+                .episodes()
+                .binary_search_by_key(&id, |e| e.id)
+                .ok()
+                .and_then(|slot| brain.memory.at(slot))
+        };
+        if !(0..=revision).contains(&audit.revision)
+            || find(audit.episode).is_none_or(|e| e.event != audit.choice.topic)
+            || audit
+                .counterexample
+                .is_some_and(|id| id == audit.episode || find(id).is_none())
+        {
+            return Err(Error::Invalid("audit references"));
+        }
+    }
     let mut statement = tx.prepare("SELECT cue,slot FROM cues")?;
     let mut rows = statement.query([])?;
     let mut expected = brain
