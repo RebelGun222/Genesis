@@ -70,7 +70,7 @@ pub struct Reflection {
 #[derive(Default)]
 pub struct World {
     samples: BTreeMap<(u8, u8), VecDeque<Transition>>,
-    latest: Option<(usize, Transition)>,
+    pub(crate) recent: BTreeMap<usize, Transition>,
     pub(crate) pending: Option<(usize, Transition)>,
 }
 
@@ -138,6 +138,8 @@ pub struct Alternative {
     pub action: u8,
     pub score: f64,
     pub samples: usize,
+    /// Expected unused horizon on success (zero on failure or for Return).
+    pub earliness: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -150,11 +152,14 @@ pub struct Plan {
 
 impl World {
     pub fn last(&self) -> Option<Transition> {
-        self.latest.map(|(_, t)| t)
+        self.recent.last_key_value().map(|(_, t)| *t)
     }
     pub(crate) fn record(&mut self, slot: usize, step: Transition) {
-        if self.latest.is_none_or(|(last, _)| slot > last) {
-            self.latest = Some((slot, step));
+        // A per-pair tail of HISTORY samples contains every transition in
+        // the global tail of the same length, even on out-of-order restoration.
+        self.recent.insert(slot, step);
+        if self.recent.len() > HISTORY {
+            self.recent.pop_first();
         }
         let xs = self
             .samples
@@ -211,17 +216,20 @@ impl World {
 
 fn best(actions: &[Alternative]) -> Option<Alternative> {
     // Ordered actions give deterministic tie breaking.
-    actions
-        .iter()
-        .copied()
-        .reduce(|a, b| if b.score > a.score { b } else { a })
+    actions.iter().copied().reduce(|a, b| {
+        if (b.score, b.earliness) > (a.score, a.earliness) {
+            b
+        } else {
+            a
+        }
+    })
 }
 
 struct Search {
     goal: Goal,
     work: usize,
     used: usize,
-    memo: BTreeMap<(u8, u8), f64>,
+    memo: BTreeMap<(u8, u8), (f64, f64)>,
 }
 impl Search {
     fn actions(
@@ -237,21 +245,22 @@ impl Search {
                 continue;
             }
             let mut sum = 0.;
+            let mut early = 0.;
             for x in xs {
                 if self.used == self.work {
                     return Err(WorldError::Exhausted(self.used));
                 }
                 self.used += 1;
                 let hit = self.goal == Goal::Reach(x.next);
-                let future = if depth == 1 || x.terminal || hit {
-                    0.
+                let (future, earliness) = if depth == 1 || x.terminal || hit {
+                    (0., 0.)
                 } else {
                     let key = (x.next, depth - 1);
                     if let Some(&v) = self.memo.get(&key) {
                         v
                     } else {
                         let options = self.actions(world, x.next, depth - 1, u8::MAX)?;
-                        let v = best(&options).map_or(0., |a| a.score);
+                        let v = best(&options).map_or((0., 0.), |a| (a.score, a.earliness));
                         self.memo.insert(key, v);
                         v
                     }
@@ -259,6 +268,7 @@ impl Search {
                 sum += match self.goal {
                     Goal::Return => f64::from(x.reward) + 0.95 * future,
                     Goal::Reach(_) => {
+                        early += if hit { f64::from(depth - 1) } else { earliness };
                         if hit {
                             1.
                         } else {
@@ -271,6 +281,7 @@ impl Search {
                 action,
                 score: sum / xs.len() as f64,
                 samples: xs.len(),
+                earliness: early / xs.len() as f64,
             });
         }
         Ok(values)

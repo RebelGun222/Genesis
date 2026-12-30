@@ -4,6 +4,18 @@
 В этом прототипе Genesis прогнозирует одно число, запоминает ошибку и учится
 использовать контекст предыдущих событий. Всё работает локально на CPU.
 
+## Модель мира и самостоятельный выбор
+
+Запустите короткую симуляцию в отдельной базе. Второй запуск продолжит первый.
+
+```sh
+cargo run --locked --release -- --state lab.sqlite3 live 7 left
+cargo run --locked --release -- --state lab.sqlite3 live 9 left
+cargo run --locked --release -- --state lab.sqlite3 decide 0
+```
+
+[Устройство цикла, команды и ограничения](docs/WORLD.md) · [Результаты экспериментов](docs/WORLD_RESULTS.md)
+
 ## Продолжить после выключения компьютера
 
 Для сборки нужны стабильный Rust и компилятор C. В Windows с Rust MSVC

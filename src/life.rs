@@ -327,3 +327,49 @@ async fn run(
     }
     Ok(report)
 }
+
+/// An internally proposed experiment. No outcome is added to memory by proposing it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Intent {
+    pub inquiry: Choice,
+    pub target: u8,
+    pub test_action: u8,
+    pub first_action: u8,
+    pub route: Plan,
+}
+
+impl Brain {
+    /// Select what to recheck across states. The route horizon excludes the
+    /// final probe. Abstain if this goal is unsupported within the budget.
+    pub fn intent(&self, start: u8, budget: Budget) -> Result<Intent, WorldError> {
+        budget.validate()?;
+        if start >= STATES {
+            return Err(WorldError::Index);
+        }
+        let mut candidates = Vec::new();
+        for t in self.world().recent.values().rev() {
+            let pair = (t.state, t.action);
+            if !candidates.contains(&pair) {
+                candidates.push(pair)
+            }
+        }
+        if candidates.is_empty() {
+            return Err(WorldError::Unknown);
+        }
+        let labels: Vec<_> = candidates.iter().map(|&(s, a)| topic(s, a)).collect();
+        let topics: Vec<_> = labels.iter().map(String::as_str).collect();
+        let inquiry = self.choose(&topics).map_err(|_| WorldError::Actions)?;
+        let (target, test_action) = candidates[inquiry.position];
+        let route = self
+            .world()
+            .plan(start, crate::world::Goal::Reach(target), budget)?;
+        let first_action = route.action.unwrap_or(test_action);
+        Ok(Intent {
+            inquiry,
+            target,
+            test_action,
+            first_action,
+            route,
+        })
+    }
+}

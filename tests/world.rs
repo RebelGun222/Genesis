@@ -350,3 +350,65 @@ fn cli_resume_matches_uninterrupted_decisions() {
     invoke("manual", &["plan", "0", "2", "2"]);
     invoke("manual", &["verify"]);
 }
+
+#[test]
+fn proposes_an_experiment_from_real_events_and_recovers_it() {
+    run(async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("intent.sqlite");
+        let (tx, worker) = runtime::spawn_persistent(&path, DIM, 1).await.unwrap();
+        tx.step(step(2, 7, 0, -1., true)).await.unwrap();
+        tx.step(step(0, 3, 2, 0., false)).await.unwrap();
+        tx.observe("world/1/1".into(), vec![0.; DIM], 1.)
+            .await
+            .unwrap();
+        drop(tx);
+        let b = worker.await.unwrap().unwrap();
+        let goal = b.intent(0, budget(3)).unwrap();
+        assert_eq!(
+            (goal.target, goal.test_action, goal.first_action),
+            (2, 7, 3)
+        );
+        assert_eq!(b.intent(2, budget(3)).unwrap().first_action, 7);
+        assert_eq!(
+            goal,
+            storage::load_active(&path)
+                .unwrap()
+                .intent(0, budget(3))
+                .unwrap()
+        );
+        assert_eq!(b.memory().total(), 3);
+    });
+}
+
+#[test]
+fn terminal_and_unreachable_states_do_not_invent_routes() {
+    let mut b = Brain::new(DIM);
+    assert_eq!(b.intent(0, budget(3)), Err(WorldError::Unknown));
+    b.learn_transition(step(0, 0, 1, 1., true)).unwrap();
+    b.learn_transition(step(1, 0, 2, 1., false)).unwrap();
+    assert_eq!(
+        b.world().plan(0, Goal::Reach(2), budget(3)),
+        Err(WorldError::Unreachable)
+    );
+    assert_eq!(b.intent(7, budget(2)), Err(WorldError::Unknown));
+}
+
+#[test]
+fn equal_reach_probability_prefers_arrival_over_another_loop() {
+    let mut b = Brain::new(DIM);
+    for t in [
+        step(0, 0, 1, 1., false),
+        step(1, 0, 0, 0., false),
+        step(0, 1, 2, -1., true),
+    ] {
+        b.learn_transition(t).unwrap();
+    }
+    let p = b.world().plan(0, Goal::Reach(2), budget(4)).unwrap();
+    assert_eq!(p.value, 1.);
+    assert_eq!(p.action, Some(1));
+    assert_eq!(
+        b.world().plan(0, Goal::Return, budget(4)).unwrap().action,
+        Some(0)
+    );
+}

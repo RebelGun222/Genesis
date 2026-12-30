@@ -14,6 +14,7 @@ genesis --state PATH live STEPS left|right
 genesis --state PATH step STATE ACTION NEXT REWARD done|continue
 genesis --state PATH plan STATE DEPTH [TARGET]
 genesis --state PATH decide STATE [ACTION ...]
+genesis --state PATH intent STATE
 genesis --state PATH recall X1 [X2 ...]
 genesis --state PATH focus [TOPIC ...] | audit
 genesis --state PATH inspect | verify | rest | idle | reviews | review EPISODE_ID";
@@ -121,6 +122,11 @@ fn run() -> Result<()> {
                         Budget::default(),
                     )?;
                     lab::explain(&decision);
+                }
+                "intent" if rest.len() == 1 => {
+                    let b = storage::load_active(path)?;
+                    let intent = b.intent(rest[0].parse()?, Budget::default())?;
+                    println!("Перепроверить действие {} в состоянии {}. Первый шаг {}. Оценка вероятности добраться до состояния {:.3}.",intent.test_action,intent.target,intent.first_action,intent.route.value);
                 }
                 "focus" => {
                     let brain = storage::load_active(path)?;
