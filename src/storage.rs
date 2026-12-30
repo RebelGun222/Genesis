@@ -1,5 +1,6 @@
 //! SQLite format v2 with transactional migration from v1. Acknowledged mutations have one common transaction boundary.
 //! The header covers all model state except scratch buffers and indexed records.
+mod dynamics;
 use crate::{
     brain::Model,
     consolidation::{key, similarity, Index, Review},
@@ -197,6 +198,7 @@ fn restore(tx: &Transaction<'_>, full: bool, upgrade: bool) -> Result<(i64, Brai
         (n, m, model, tick, Some(index))
     };
     let mut brain = Brain {
+        world: Default::default(),
         model,
         memory: Memory::new(),
         knowledge: Knowledge::default(),
@@ -275,6 +277,7 @@ fn restore(tx: &Transaction<'_>, full: bool, upgrade: bool) -> Result<(i64, Brai
             return Err(Error::Invalid("record count"));
         }
     }
+    dynamics::restore(tx, &mut brain, full)?;
     if full && version == VERSION {
         verify_archive(tx, &brain, revision)?;
     }
@@ -418,7 +421,11 @@ impl Store {
                 index_episode(&tx, slot, e, &salient(&e.features))?;
             }
         }
+        if let Some((slot, t)) = brain.world.pending {
+            dynamics::write(&tx, slot, t)?;
+        }
         tx.commit()?;
+        brain.world.pending = None;
         brain.trim();
         self.revision = next;
         brain.memory.dirty.as_mut().unwrap().clear();

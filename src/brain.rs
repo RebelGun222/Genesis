@@ -56,6 +56,7 @@ pub(crate) struct Model {
 }
 
 pub struct Brain {
+    pub(crate) world: crate::world::World,
     pub(crate) model: Model,
     pub(crate) index: Index,
     pub(crate) memory: Memory,
@@ -74,6 +75,7 @@ impl Brain {
         assert!(dimension > 0);
         Self {
             index: Index::new(dimension),
+            world: Default::default(),
             model: Model {
                 predictor: Predictor::new(dimension),
                 associations: Network::new(dimension),
