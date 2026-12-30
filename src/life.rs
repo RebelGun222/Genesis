@@ -36,7 +36,17 @@ pub struct Specialist {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct Bid {
+    pub action: u8,
+    pub expected_return: Option<f64>,
+    pub drive_bonus: f64,
+    pub local_bonus: f64,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Decision {
+    pub bids: Vec<Bid>,
     pub action: u8,
     pub state: SelfState,
     pub inquiry: Choice,
@@ -150,6 +160,7 @@ impl Brain {
         let readiness = (1. - state.mean_error + state.progress).clamp(0., 1.);
         let strength = inquiry.scores.iter().copied().fold(0f32, f32::max);
         let bonus = GENOME.curiosity_gain * readiness * f64::from(strength.min(1.));
+        let mut bids = Vec::new();
         let mut winner = None;
         for &a in &actions {
             let known = options.iter().find(|x| x.action == a);
@@ -158,9 +169,17 @@ impl Brain {
             let uncertainty = specialists.iter().find(|s| s.action == a).map_or(0., |s| {
                 f64::from(s.expected_error) / (s.support as f64).sqrt()
             });
-            let score = known.map_or(0., |x| x.score)
-                + if a == inquiry_action { bonus } else { 0. }
-                + GENOME.curiosity_gain * readiness * uncertainty;
+            let expected_return = known.map(|x| x.score);
+            let drive_bonus = if a == inquiry_action { bonus } else { 0. };
+            let local_bonus = GENOME.curiosity_gain * readiness * uncertainty;
+            let score = expected_return.unwrap_or_default() + drive_bonus + local_bonus;
+            bids.push(Bid {
+                action: a,
+                expected_return,
+                drive_bonus,
+                local_bonus,
+                score,
+            });
             let rank = (known.is_none(), score);
             if winner.is_none_or(|(old, _)| rank > old) {
                 winner = Some((rank, a))
@@ -168,6 +187,7 @@ impl Brain {
         }
         let action = winner.ok_or(WorldError::Unknown)?.1;
         Ok(Decision {
+            bids,
             action,
             state,
             inquiry,

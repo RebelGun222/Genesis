@@ -34,3 +34,7 @@ jobs:
         run: cargo run --locked --release --example stream -- --holdout
       - name: Intrinsic task selection evaluation
         run: cargo run --locked --release --example curriculum -- --holdout
+      - name: Experience and restart controls
+        run: cargo run --locked --release --example twins
+      - name: World evaluation on the original implementation seed
+        run: cargo run --locked --release --example world -- feb012e8effb5a3e

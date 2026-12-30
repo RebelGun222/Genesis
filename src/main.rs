@@ -1,10 +1,19 @@
-use genesis::{runtime, storage, Brain};
+use genesis::{
+    runtime, storage,
+    world::{self, Budget, Goal, Transition},
+    Brain,
+};
+mod lab;
 use std::path::Path;
 use std::process::ExitCode;
 
 const USAGE: &str = "genesis                                      demo in data/demo.sqlite3
 genesis --state PATH observe EVENT TARGET X1 [X2 ...]
 genesis --state PATH predict X1 [X2 ...]
+genesis --state PATH live STEPS left|right
+genesis --state PATH step STATE ACTION NEXT REWARD done|continue
+genesis --state PATH plan STATE DEPTH [TARGET]
+genesis --state PATH decide STATE [ACTION ...]
 genesis --state PATH recall X1 [X2 ...]
 genesis --state PATH focus [TOPIC ...] | audit
 genesis --state PATH inspect | verify | rest | idle | reviews | review EPISODE_ID";
@@ -49,6 +58,70 @@ fn run() -> Result<()> {
         [help] if help == "--help" || help == "-h" => println!("{USAGE}"),
         [flag, path, cmd, rest @ ..] if flag == "--state" && !path.is_empty() => {
             match cmd.as_str() {
+                "live" if rest.len() == 2 => {
+                    let side = match rest[1].as_str() {
+                        "left" => 0,
+                        "right" => 1,
+                        _ => return Err(USAGE.into()),
+                    };
+                    rt.block_on(lab::simulate(path, rest[0].parse()?, side))?;
+                }
+                "step" if rest.len() == 5 => {
+                    let t = Transition {
+                        state: rest[0].parse()?,
+                        action: rest[1].parse()?,
+                        next: rest[2].parse()?,
+                        reward: rest[3].parse()?,
+                        terminal: match rest[4].as_str() {
+                            "done" => true,
+                            "continue" => false,
+                            _ => return Err(USAGE.into()),
+                        },
+                    };
+                    t.validate()?;
+                    rt.block_on(async {
+                        let (tx, worker) = runtime::spawn_persistent(path, world::DIM, 8).await?;
+                        let r = tx.step(t).await?;
+                        drop(tx);
+                        worker.await??;
+                        println!(
+                            "episode={} expected_reward={:?} p_outcome={:?} prediction={} error={}",
+                            r.episode.episode_id,
+                            r.predicted_reward,
+                            r.outcome_probability,
+                            r.episode.prediction,
+                            r.episode.error
+                        );
+                        Ok::<(), Box<dyn std::error::Error>>(())
+                    })?;
+                }
+                "plan" if (2..=3).contains(&rest.len()) => {
+                    let goal = match rest.get(2) {
+                        Some(t) => Goal::Reach(t.parse()?),
+                        None => Goal::Return,
+                    };
+                    let budget = Budget {
+                        depth: rest[1].parse()?,
+                        ..Default::default()
+                    };
+                    let plan =
+                        storage::load_active(path)?
+                            .world()
+                            .plan(rest[0].parse()?, goal, budget)?;
+                    println!("{plan:#?}");
+                }
+                "decide" if (1..=9).contains(&rest.len()) => {
+                    let actions = rest[1..]
+                        .iter()
+                        .map(|x| x.parse())
+                        .collect::<std::result::Result<Vec<u8>, _>>()?;
+                    let decision = storage::load_active(path)?.decide(
+                        rest[0].parse()?,
+                        &actions,
+                        Budget::default(),
+                    )?;
+                    lab::explain(&decision);
+                }
                 "focus" => {
                     let brain = storage::load_active(path)?;
                     let choice = if rest.is_empty() {
