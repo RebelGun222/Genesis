@@ -1,6 +1,8 @@
 //! Single-writer asynchronous driver for an ordered online learner.
 use crate::consolidation::Review;
+use crate::life::Decision;
 use crate::motivation::{Choice, ChoiceError, MAX_TOPICS};
+use crate::world::{Budget, Goal, Plan, Reflection, Transition, WorldError, ACTIONS};
 use crate::{
     storage::{Error, Store},
     Brain, BrainReport, InputError, Origin,
@@ -11,6 +13,15 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 enum Request {
+    Last(oneshot::Sender<Option<Transition>>),
+    Step(Transition, oneshot::Sender<Result<Reflection, SubmitError>>),
+    Plan(u8, Goal, Budget, oneshot::Sender<Result<Plan, SubmitError>>),
+    Decide(
+        u8,
+        Vec<u8>,
+        Budget,
+        oneshot::Sender<Result<Decision, SubmitError>>,
+    ),
     Choose {
         topics: Vec<String>,
         result: oneshot::Sender<Result<Choice, SubmitError>>,
@@ -42,6 +53,8 @@ pub struct Sender(mpsc::Sender<Request>);
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SubmitError {
     #[error(transparent)]
+    World(#[from] WorldError),
+    #[error(transparent)]
     Choice(#[from] ChoiceError),
     #[error("worker closed")]
     Closed,
@@ -58,6 +71,30 @@ pub enum SubmitError {
 }
 
 impl Sender {
+    pub async fn last_transition(&self) -> Result<Option<Transition>, SubmitError> {
+        self.submit(Request::Last).await
+    }
+    pub async fn step(&self, transition: Transition) -> Result<Reflection, SubmitError> {
+        self.submit(|result| Request::Step(transition, result))
+            .await?
+    }
+    pub async fn plan(&self, start: u8, goal: Goal, budget: Budget) -> Result<Plan, SubmitError> {
+        self.submit(|result| Request::Plan(start, goal, budget, result))
+            .await?
+    }
+    pub async fn decide(
+        &self,
+        start: u8,
+        available: Vec<u8>,
+        budget: Budget,
+    ) -> Result<Decision, SubmitError> {
+        if available.len() > ACTIONS as usize {
+            return Err(WorldError::Actions.into());
+        }
+        self.submit(|result| Request::Decide(start, available, budget, result))
+            .await?
+    }
+
     async fn submit<T>(
         &self,
         build: impl FnOnce(oneshot::Sender<T>) -> Request,
@@ -186,6 +223,31 @@ fn finish<T>(
 fn dispatch(request: Request, brain: &mut Brain, store: Option<&mut Store>) -> Result<(), Error> {
     let count = brain.knowledge().beliefs().len();
     match request {
+        Request::Last(reply) => {
+            let _ = reply.send(brain.world().last());
+            Ok(())
+        }
+        Request::Step(step, result) => {
+            let answer = brain.learn_transition(step).map_err(SubmitError::World);
+            finish(answer, result, brain, store)
+        }
+        Request::Plan(start, goal, budget, result) => {
+            let _ = result.send(
+                brain
+                    .world()
+                    .plan(start, goal, budget)
+                    .map_err(SubmitError::World),
+            );
+            Ok(())
+        }
+        Request::Decide(start, available, budget, result) => {
+            let _ = result.send(
+                brain
+                    .decide(start, &available, budget)
+                    .map_err(SubmitError::World),
+            );
+            Ok(())
+        }
         Request::Choose { topics, result } => {
             let names: Vec<_> = topics.iter().map(String::as_str).collect();
             let _ = result.send(brain.choose(&names).map_err(SubmitError::Choice));
@@ -314,7 +376,7 @@ async fn open_queue(
             let Some(request) = request else {
                 break;
             };
-            pending |= matches!(request, Request::Observe { .. });
+            pending |= matches!(request, Request::Observe { .. } | Request::Step(..));
             state = tokio::task::spawn_blocking(move || {
                 let (store, brain) = &mut state;
                 dispatch(request, brain, Some(store))?;
