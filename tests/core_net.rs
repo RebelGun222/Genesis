@@ -122,3 +122,30 @@ fn plain_utf8_prefixes_match_explicit_training_examples() {
     assert!(c.push(&[], "x").is_err());
     assert!(c.push(&["x"], &"а".repeat(49)).is_err());
 }
+
+// A small, separable training set. This checks the optimiser, not transfer.
+// The last word has no predictive value. Flipping the labels must reverse
+// the learned decision for every input from the same initialisation.
+#[test]
+fn learns_opposite_labels_for_the_same_contexts() {
+    let dataset = |flip: bool| {
+        let mut data = Corpus::default();
+        for (i, key) in ["larch", "birch", "pine", "oak"].iter().enumerate() {
+            let y = if (i % 2 == 0) ^ flip { "east" } else { "west" };
+            data.push(&[key, "cloud"], y).unwrap();
+        }
+        data
+    };
+    let a = dataset(false);
+    let b = dataset(true);
+    let initial = Model::new(&a, 137).unwrap();
+    for (train, opposite) in [(&a, &b), (&b, &a)] {
+        let mut m = initial.clone();
+        let before = m.evaluate(train, false).unwrap().0;
+        m.train(train, 64).unwrap();
+        let after = m.evaluate(train, false).unwrap().0;
+        assert!(after.mean_loss < before.mean_loss);
+        assert_eq!(after.hits, after.count);
+        assert_eq!(m.evaluate(opposite, false).unwrap().0.hits, 0);
+    }
+}
