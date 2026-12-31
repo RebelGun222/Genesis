@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 const USAGE: &str = "genesis                                      demo in data/demo.sqlite3
+genesis --state PATH chat
 genesis --state PATH train FILE [LIMIT]
 genesis --state PATH evaluate FILE
 genesis --state PATH priorities
@@ -63,6 +64,7 @@ fn run() -> Result<()> {
         [help] if help == "--help" || help == "-h" => println!("{USAGE}"),
         [flag, path, cmd, rest @ ..] if flag == "--state" && !path.is_empty() => {
             match cmd.as_str() {
+                "chat" if rest.is_empty() => chat(Path::new(path))?,
                 "train" if (1..=2).contains(&rest.len()) => {
                     let limit = rest
                         .get(1)
@@ -368,4 +370,44 @@ fn metrics(label: &str, m: storage::training::Metrics) {
     if let (Some(mae), Some(rmse)) = (m.mae(), m.rmse()) {
         println!("{label}   n={}   MAE={mae:.6}   RMSE={rmse:.6}", m.count);
     }
+}
+
+fn chat(path: &Path) -> Result<()> {
+    use genesis::language::{Dialogue, Error};
+    use std::io::{self, BufRead, IsTerminal, Read, Write};
+    let mut dialogue = Dialogue::open(path)?;
+    let terminals = io::stdin().is_terminal();
+    let mut reader = io::stdin().lock();
+    println!(
+        "Genesis • Языковая память • Эпизодов {}. /помощь • /выход",
+        dialogue.episodes()
+    );
+    let mut line = String::new();
+    loop {
+        if terminals {
+            print!("› ");
+            io::stdout().flush()?;
+        }
+        line.clear();
+        // One overlong input must never be split into several assertions.
+        if reader.by_ref().take(515).read_line(&mut line)? == 0 {
+            break;
+        }
+        if line.len() >= 515 {
+            return Err("Слишком длинная строка. Ввод остановлен.".into());
+        }
+        let input = line.trim_end_matches(['\r', '\n']);
+        if input.trim() == "/выход" || input.trim() == "/exit" {
+            break;
+        }
+        if input.is_empty() {
+            continue;
+        }
+        match dialogue.respond(input) {
+            Ok(response) => println!("{response}"),
+            Err(e @ (Error::Storage(_) | Error::Closed)) => return Err(e.into()),
+            Err(e) => println!("{e}"),
+        }
+    }
+    Ok(())
 }

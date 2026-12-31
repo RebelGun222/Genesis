@@ -3,6 +3,7 @@ pub mod brain;
 pub mod consolidation;
 mod delta;
 pub mod knowledge;
+pub mod language;
 pub mod life;
 pub mod memory;
 pub mod motivation;
