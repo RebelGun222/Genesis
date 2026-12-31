@@ -9,7 +9,8 @@ enum Policy {
     Random,
     Shuffled,
     Fixed,
-    Adaptive,
+    Window,
+    Persistent,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -52,7 +53,8 @@ fn run(policy: Policy, world: World, seed: u32) -> f64 {
                 order[step % N]
             }
             Policy::Fixed => brain.choose_fixed(&topics).unwrap().position,
-            Policy::Adaptive => brain.choose(&topics).unwrap().position,
+            Policy::Window => brain.choose_window(&topics).unwrap().position,
+            Policy::Persistent => brain.choose(&topics).unwrap().position,
         };
         let mut selected = (0., 0.);
         for i in 0..N {
@@ -87,9 +89,10 @@ fn main() {
     } else {
         1
     };
-    println!("world,queue,random,shuffled,fixed,adaptive,wins_vs_shuffled,wins_vs_fixed");
+    println!("world,queue,random,shuffled,fixed,window,wins_vs_shuffled,wins_vs_fixed,persistent,wins_vs_window,ties,losses");
     for world in [World::Sparse, World::Uniform, World::Shift, World::Noise] {
-        let mut sums = [0.; 5];
+        let mut sums = [0.; 6];
+        let (mut wins, mut losses) = (0, 0);
         let (mut shuffled, mut fixed) = (0, 0);
         for seed in start..start + 32 {
             let errors = [
@@ -97,23 +100,27 @@ fn main() {
                 Policy::Random,
                 Policy::Shuffled,
                 Policy::Fixed,
-                Policy::Adaptive,
+                Policy::Window,
+                Policy::Persistent,
             ]
             .map(|p| run(p, world, seed));
             for (s, v) in sums.iter_mut().zip(errors) {
                 *s += v / 32.;
             }
+            wins += usize::from(errors[5] < errors[4]);
+            losses += usize::from(errors[5] > errors[4]);
             shuffled += usize::from(errors[4] < errors[2]);
             fixed += usize::from(errors[4] < errors[3]);
         }
-        let [q, r, s, f, a] = sums;
-        println!("{world:?},{q:.5},{r:.5},{s:.5},{f:.5},{a:.5},{shuffled},{fixed}");
+        let [q, r, s, f, a, p] = sums;
+        let ties = 32 - wins - losses;
+        println!("{world:?},{q:.5},{r:.5},{s:.5},{f:.5},{a:.5},{shuffled},{fixed},{p:.5},{wins},{ties},{losses}");
     }
 }
 
 #[test]
 fn same_seed_and_budget_are_reproducible() {
-    let score = run(Policy::Adaptive, World::Noise, 31);
-    assert_eq!(score, run(Policy::Adaptive, World::Noise, 31));
+    let score = run(Policy::Persistent, World::Noise, 31);
+    assert_eq!(score, run(Policy::Persistent, World::Noise, 31));
     assert!((0.0..=2.0).contains(&score));
 }

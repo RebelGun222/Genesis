@@ -4,6 +4,22 @@
 В этом прототипе Genesis прогнозирует одно число, запоминает ошибку и учится
 использовать контекст предыдущих событий. Всё работает локально на CPU.
 
+## Обучение из файла
+
+Для первой проверки возьмите новую базу и два набора из каталога datasets.
+
+```sh
+cargo run --release --locked -- --state model.sqlite3 train datasets/train.txt
+cargo run --release --locked -- --state model.sqlite3 evaluate datasets/check.txt
+cargo run --release --locked -- --state model.sqlite3 predict 0.75 -0.25
+cargo run --release --locked -- --state model.sqlite3 priorities
+```
+
+Команда train продолжает с первой непринятой строки. Новые строки добавляйте в конец.
+Для проверки задайте отдельный файл. Примеры из него не участвуют в обновлении весов.
+
+[Формат данных, ограничения и результаты](docs/TRAINING.md)
+
 ## Модель мира и самостоятельный выбор
 
 Запустите короткую симуляцию в отдельной базе. Второй запуск продолжит первый.

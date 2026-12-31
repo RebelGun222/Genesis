@@ -40,3 +40,10 @@ jobs:
         run: cargo run --locked --release --example world -- feb012e8effb5a3e
       - name: Paired evaluation of drift and stationary noise
         run: cargo run --locked --release --example plasticity -- 69256a17c64c9204
+      - name: Resume training and evaluate without updating weights
+        run: |
+          cargo run --locked --release -- --state training.sqlite3 train datasets/train.txt 75
+          cargo run --locked --release -- --state training.sqlite3 train datasets/train.txt
+          cargo run --locked --release -- --state training.sqlite3 evaluate datasets/check.txt
+          cargo run --locked --release -- --state training.sqlite3 priorities
+          cargo run --locked --release -- --state training.sqlite3 verify

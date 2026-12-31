@@ -8,6 +8,9 @@ use std::path::Path;
 use std::process::ExitCode;
 
 const USAGE: &str = "genesis                                      demo in data/demo.sqlite3
+genesis --state PATH train FILE [LIMIT]
+genesis --state PATH evaluate FILE
+genesis --state PATH priorities
 genesis --state PATH observe EVENT TARGET X1 [X2 ...]
 genesis --state PATH predict X1 [X2 ...]
 genesis --state PATH live STEPS left|right
@@ -60,6 +63,44 @@ fn run() -> Result<()> {
         [help] if help == "--help" || help == "-h" => println!("{USAGE}"),
         [flag, path, cmd, rest @ ..] if flag == "--state" && !path.is_empty() => {
             match cmd.as_str() {
+                "train" if (1..=2).contains(&rest.len()) => {
+                    let limit = rest
+                        .get(1)
+                        .map(|s| s.parse())
+                        .transpose()?
+                        .unwrap_or(storage::training::MAX_BATCH);
+                    let report =
+                        storage::training::train(Path::new(path), Path::new(&rest[0]), limit)?;
+                    let done = report.skipped + report.online.count;
+                    println!(
+                        "Обучено {done}/{}. Пропущено уже сохранённых {}. Новых {}. Осталось {}.",
+                        report.total,
+                        report.skipped,
+                        report.online.count,
+                        report.total - done
+                    );
+                    metrics("Прогноз до обновления", report.online);
+                }
+                "evaluate" if rest.len() == 1 => {
+                    let (actual, zero) =
+                        storage::training::evaluate(Path::new(path), Path::new(&rest[0]))?;
+                    metrics("Модель", actual);
+                    metrics("Нулевой прогноз", zero);
+                }
+                "priorities" if rest.is_empty() => {
+                    let brain = storage::load_active(path)?;
+                    let mut entries: Vec<_> = brain.priorities().collect();
+                    entries.sort_by(|a, b| b.1.skill.total_cmp(&a.1.skill));
+                    println!("Тем с долговременной оценкой {}", entries.len());
+                    for (topic, p) in entries {
+                        println!(
+                            "{topic:?}   наблюдений {}   оценка {:+.4}   множитель {:.4}",
+                            p.observations,
+                            p.skill,
+                            p.multiplier()
+                        );
+                    }
+                }
                 "live" if rest.len() == 2 => {
                     let side = match rest[1].as_str() {
                         "left" => 0,
@@ -321,4 +362,10 @@ async fn demo(path: &Path) -> Result<()> {
     );
     summary(&brain);
     Ok(())
+}
+
+fn metrics(label: &str, m: storage::training::Metrics) {
+    if let (Some(mae), Some(rmse)) = (m.mae(), m.rmse()) {
+        println!("{label}   n={}   MAE={mae:.6}   RMSE={rmse:.6}", m.count);
+    }
 }
