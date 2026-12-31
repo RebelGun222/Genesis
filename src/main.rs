@@ -12,7 +12,8 @@ genesis --state PATH observe EVENT TARGET X1 [X2 ...]
 genesis --state PATH predict X1 [X2 ...]
 genesis --state PATH live STEPS left|right
 genesis --state PATH step STATE ACTION NEXT REWARD done|continue
-genesis --state PATH plan STATE DEPTH [TARGET]
+genesis --state PATH plan|adaptive STATE DEPTH [TARGET]
+genesis --state PATH plasticity
 genesis --state PATH decide STATE [ACTION ...]
 genesis --state PATH intent STATE
 genesis --state PATH recall X1 [X2 ...]
@@ -86,17 +87,35 @@ fn run() -> Result<()> {
                         drop(tx);
                         worker.await??;
                         println!(
-                            "episode={} expected_reward={:?} p_outcome={:?} prediction={} error={}",
+                            "episode={} expected_reward={:?} p_outcome={:?} adaptive_reward={:?} adaptive_p={:?} branch={:?} prediction={} error={}",
                             r.episode.episode_id,
                             r.predicted_reward,
-                            r.outcome_probability,
+                            r.outcome_probability,r.adaptive_reward,r.adaptive_probability,r.change,
                             r.episode.prediction,
                             r.episode.error
                         );
                         Ok::<(), Box<dyn std::error::Error>>(())
                     })?;
                 }
-                "plan" if (2..=3).contains(&rest.len()) => {
+                "plasticity" if rest.is_empty() => {
+                    let brain = storage::load_active(path)?;
+                    let world = brain.world();
+                    let regulation = world.regulation();
+                    println!(
+                        "Изменчивость {:.1}%. Сравнений {}. Глубина {}. Временных ветвей {}.",
+                        regulation.pressure * 100.,
+                        regulation.comparisons,
+                        regulation.regulate(Budget::default())?.depth,
+                        world.branches().len()
+                    );
+                    for ((s, a), branch) in world.branches() {
+                        println!(
+                            "Состояние {s}, действие {a}. Наблюдений {}. Снижение ошибки {:.3}.",
+                            branch.support, branch.gain
+                        );
+                    }
+                }
+                "plan" | "adaptive" if (2..=3).contains(&rest.len()) => {
                     let goal = match rest.get(2) {
                         Some(t) => Goal::Reach(t.parse()?),
                         None => Goal::Return,
@@ -105,10 +124,13 @@ fn run() -> Result<()> {
                         depth: rest[1].parse()?,
                         ..Default::default()
                     };
-                    let plan =
-                        storage::load_active(path)?
-                            .world()
-                            .plan(rest[0].parse()?, goal, budget)?;
+                    let brain = storage::load_active(path)?;
+                    let start = rest[0].parse()?;
+                    let plan = if cmd == "plan" {
+                        brain.world().plan(start, goal, budget)?
+                    } else {
+                        brain.world().adaptive_plan(start, goal, budget)?
+                    };
                     println!("{plan:#?}");
                 }
                 "decide" if (1..=9).contains(&rest.len()) => {
