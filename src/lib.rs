@@ -1,6 +1,7 @@
 pub mod association;
 pub mod brain;
 pub mod consolidation;
+pub mod core_net;
 mod delta;
 pub mod knowledge;
 pub mod language;
