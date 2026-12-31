@@ -49,3 +49,7 @@ jobs:
           cargo run --locked --release -- --state training.sqlite3 verify
       - name: Grounded answers and transfer with and without exceptions
         run: cargo run --locked --release --example transfer -- 9897ba84f5262cd7
+      - name: Paired next-token transfer and controls
+        run: cargo run --locked --release --example learned_core -- 093680f3d68a4e98
+      - name: Distance sensitivity with four targets
+        run: cargo run --locked --release --example distance -- 093680f3d68a4e98
