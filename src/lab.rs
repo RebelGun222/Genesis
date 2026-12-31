@@ -47,6 +47,12 @@ pub(super) fn explain(d: &Decision) {
         d.inquiry_action,
         d.specialists.len()
     );
+    println!(
+        "Изменчивость {:.1}%. Глубина {}. Временных ветвей {}.",
+        d.regulation.pressure * 100.,
+        d.depth,
+        d.active_branches
+    );
     for b in &d.bids {
         let forecast = b
             .expected_return
@@ -67,6 +73,12 @@ pub(super) async fn simulate(path: &str, steps: u8, side: u8) -> super::Result<(
             c.reflection.episode.episode_id, t.state
         );
         explain(&c.decision);
+        use genesis::plasticity::Change;
+        match c.reflection.change {
+            Change::Created => println!("Выделена ветвь для изменившегося правила."),
+            Change::Retired => println!("Временная ветвь снята."),
+            Change::Unchanged => {}
+        }
         println!(
             "Переход в {}. Награда {:+.2}. Ошибка нейросети {:+.3}.",
             t.next, t.reward, c.reflection.episode.error

@@ -38,3 +38,5 @@ jobs:
         run: cargo run --locked --release --example twins
       - name: World evaluation on the original implementation seed
         run: cargo run --locked --release --example world -- feb012e8effb5a3e
+      - name: Paired evaluation of drift and stationary noise
+        run: cargo run --locked --release --example plasticity -- 69256a17c64c9204

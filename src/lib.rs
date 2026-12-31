@@ -6,6 +6,7 @@ pub mod knowledge;
 pub mod life;
 pub mod memory;
 pub mod motivation;
+pub mod plasticity;
 pub mod regions;
 pub mod runtime;
 pub mod storage;

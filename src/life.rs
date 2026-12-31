@@ -1,6 +1,7 @@
 //! An attention policy and a bounded closed loop over the existing learner.
 use crate::{
     motivation::Choice,
+    plasticity::Regulation,
     regions::{AdaptiveRegion, RegionId},
     runtime::{self, SubmitError},
     storage,
@@ -46,6 +47,9 @@ pub struct Bid {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Decision {
+    pub regulation: Regulation,
+    pub depth: u8,
+    pub active_branches: usize,
     pub bids: Vec<Bid>,
     pub action: u8,
     pub state: SelfState,
@@ -129,11 +133,14 @@ impl Brain {
             }
             mask |= 1 << a;
         }
+        let regulation = self.world().regulation();
+        let budget = regulation.regulate(budget)?;
         let forecast = match self.world().search(
             start,
             crate::world::Goal::Return,
             budget,
             if mask == 0 { u8::MAX } else { mask },
+            true,
         ) {
             Ok(p) => Some(p),
             Err(WorldError::Unknown) if mask != 0 => None,
@@ -157,7 +164,8 @@ impl Brain {
             .zip(topics)
             .filter_map(|(&a, key)| self.specialist(a, key))
             .collect();
-        let readiness = (1. - state.mean_error + state.progress).clamp(0., 1.);
+        let readiness =
+            (1. - state.mean_error + state.progress).clamp(0., 1.) * regulation.exploration_scale();
         let strength = inquiry.scores.iter().copied().fold(0f32, f32::max);
         let bonus = GENOME.curiosity_gain * readiness * f64::from(strength.min(1.));
         let mut bids = Vec::new();
@@ -187,6 +195,9 @@ impl Brain {
         }
         let action = winner.ok_or(WorldError::Unknown)?.1;
         Ok(Decision {
+            regulation,
+            depth: budget.depth,
+            active_branches: self.world().branches().len(),
             bids,
             action,
             state,
@@ -360,9 +371,11 @@ impl Brain {
         let topics: Vec<_> = labels.iter().map(String::as_str).collect();
         let inquiry = self.choose(&topics).map_err(|_| WorldError::Actions)?;
         let (target, test_action) = candidates[inquiry.position];
-        let route = self
-            .world()
-            .plan(start, crate::world::Goal::Reach(target), budget)?;
+        let route = self.world().adaptive_plan(
+            start,
+            crate::world::Goal::Reach(target),
+            self.world().regulation().regulate(budget)?,
+        )?;
         let first_action = route.action.unwrap_or(test_action);
         Ok(Intent {
             inquiry,

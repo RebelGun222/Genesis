@@ -97,7 +97,7 @@ pub(super) fn restore(tx: &Transaction<'_>, brain: &mut Brain, full: bool) -> Re
             return Err(Error::Invalid("world pair count"));
         }
         for (slot, t) in recent.into_iter().rev() {
-            brain.world.record(slot, t)
+            brain.world.record(slot, t);
         }
     }
     if full {

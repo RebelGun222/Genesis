@@ -1,4 +1,5 @@
 //! Discrete empirical dynamics. Simulated outcomes never enter episode memory.
+use crate::plasticity::{Change, Routes};
 use crate::{Brain, BrainReport, InputError};
 use std::collections::{BTreeMap, VecDeque};
 
@@ -65,10 +66,15 @@ pub struct Reflection {
     pub episode: BrainReport,
     pub predicted_reward: Option<f64>,
     pub outcome_probability: Option<f64>,
+    /// Adaptive forecast before this measurement, and structural change after it.
+    pub adaptive_reward: Option<f64>,
+    pub adaptive_probability: Option<f64>,
+    pub change: Change,
 }
 
 #[derive(Default)]
 pub struct World {
+    pub(crate) routes: Routes,
     samples: BTreeMap<(u8, u8), VecDeque<Transition>>,
     pub(crate) recent: BTreeMap<usize, Transition>,
     pub(crate) pending: Option<(usize, Transition)>,
@@ -82,18 +88,25 @@ impl Brain {
     pub fn learn_transition(&mut self, step: Transition) -> Result<Reflection, WorldError> {
         step.validate()?;
         let past = self.world.samples.get(&(step.state, step.action));
-        let predicted_reward =
-            past.map(|xs| xs.iter().map(|x| f64::from(x.reward)).sum::<f64>() / xs.len() as f64);
-        let outcome_probability = past.map(|xs| {
-            xs.iter()
+        let estimate = |xs: &VecDeque<Transition>, n: usize| {
+            let recent = xs.iter().skip(xs.len() - n);
+            let reward = recent.clone().map(|x| f64::from(x.reward)).sum::<f64>();
+            let hits = recent
                 .filter(|x| (x.next, x.terminal) == (step.next, step.terminal))
-                .count() as f64
-                / xs.len() as f64
-        });
+                .count();
+            (Some(reward / n as f64), Some(hits as f64 / n as f64))
+        };
+        let baseline = past.map_or((None, None), |xs| estimate(xs, xs.len()));
+        let (predicted_reward, outcome_probability) = baseline;
+        let (adaptive_reward, adaptive_probability) =
+            match (past, self.world.branches().get(&(step.state, step.action))) {
+                (Some(xs), Some(branch)) => estimate(xs, branch.support),
+                _ => baseline,
+            };
         let slot = self.memory.total();
         let episode =
             self.try_experience(&topic(step.state, step.action), &step.input(), step.reward)?;
-        self.world.record(slot, step);
+        let change = self.world.record(slot, step);
         if self.memory.dirty.is_some() {
             self.world.pending = Some((slot, step))
         }
@@ -101,6 +114,9 @@ impl Brain {
             episode,
             predicted_reward,
             outcome_probability,
+            adaptive_reward,
+            adaptive_probability,
+            change,
         })
     }
 }
@@ -154,7 +170,7 @@ impl World {
     pub fn last(&self) -> Option<Transition> {
         self.recent.last_key_value().map(|(_, t)| *t)
     }
-    pub(crate) fn record(&mut self, slot: usize, step: Transition) {
+    pub(crate) fn record(&mut self, slot: usize, step: Transition) -> Change {
         // A per-pair tail of HISTORY samples contains every transition in
         // the global tail of the same length, even on out-of-order restoration.
         self.recent.insert(slot, step);
@@ -169,10 +185,16 @@ impl World {
             xs.pop_front();
         }
         xs.push_back(step);
+        self.routes.update((step.state, step.action), xs)
     }
 
     pub fn plan(&self, start: u8, goal: Goal, budget: Budget) -> Result<Plan, WorldError> {
-        self.search(start, goal, budget, u8::MAX)
+        self.search(start, goal, budget, u8::MAX, false)
+    }
+
+    /// Same horizon and work accounting as plan, using temporary branches.
+    pub fn adaptive_plan(&self, start: u8, goal: Goal, budget: Budget) -> Result<Plan, WorldError> {
+        self.search(start, goal, budget, u8::MAX, true)
     }
 
     pub(crate) fn search(
@@ -181,6 +203,7 @@ impl World {
         goal: Goal,
         budget: Budget,
         mask: u8,
+        adaptive: bool,
     ) -> Result<Plan, WorldError> {
         budget.validate()?;
         if start >= STATES || matches!(goal,Goal::Reach(s) if s>=STATES) {
@@ -195,6 +218,7 @@ impl World {
             });
         }
         let mut search = Search {
+            adaptive,
             goal,
             work: budget.work,
             used: 0,
@@ -226,6 +250,7 @@ fn best(actions: &[Alternative]) -> Option<Alternative> {
 }
 
 struct Search {
+    adaptive: bool,
     goal: Goal,
     work: usize,
     used: usize,
@@ -246,7 +271,12 @@ impl Search {
             }
             let mut sum = 0.;
             let mut early = 0.;
-            for x in xs {
+            let samples = if self.adaptive {
+                world.routes.support((state, action), xs.len())
+            } else {
+                xs.len()
+            };
+            for x in xs.iter().skip(xs.len() - samples) {
                 if self.used == self.work {
                     return Err(WorldError::Exhausted(self.used));
                 }
@@ -279,9 +309,9 @@ impl Search {
             }
             values.push(Alternative {
                 action,
-                score: sum / xs.len() as f64,
-                samples: xs.len(),
-                earliness: early / xs.len() as f64,
+                score: sum / samples as f64,
+                samples,
+                earliness: early / samples as f64,
             });
         }
         Ok(values)

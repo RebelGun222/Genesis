@@ -16,6 +16,19 @@ cargo run --locked --release -- --state lab.sqlite3 decide 0
 
 [Устройство цикла, команды и ограничения](docs/WORLD.md) · [Результаты экспериментов](docs/WORLD_RESULTS.md)
 
+## Когда изменилось правило
+
+После обучения на левой развилке переключите награду на правую в той же базе.
+Смотрите, как меняются выбор и число временных ветвей.
+
+```sh
+cargo run --locked --release -- --state lab.sqlite3 live 16 right
+cargo run --locked --release -- --state lab.sqlite3 plasticity
+cargo run --locked --release -- --state lab.sqlite3 decide 0
+```
+
+[Как работает пластичность и когда она ухудшает выбор](docs/PLASTICITY.md)
+
 ## Продолжить после выключения компьютера
 
 Для сборки нужны стабильный Rust и компилятор C. В Windows с Rust MSVC
