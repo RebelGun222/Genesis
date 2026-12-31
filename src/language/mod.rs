@@ -97,7 +97,11 @@ pub enum Response {
         truncated: bool,
     },
     Answer(Answer),
-    Guess(f32),
+    Guess {
+        score: f32,
+        yes: usize,
+        no: usize,
+    },
     Prompt(Claim),
     NoCandidate,
     Source(String),
@@ -198,6 +202,43 @@ impl Dialogue {
             }
         }
         x
+    }
+
+    // An independent comparison, never a proof. Each peer contributes at
+    // most one vote, regardless of the number of sources or shared classes.
+    fn peers(&self, c: &Claim) -> (usize, usize) {
+        let Some(parents) = self.graph.parents.get(&c.subject) else {
+            return (0, 0);
+        };
+        let mut yes = 0;
+        let mut no = 0;
+        for (peer, groups) in &self.graph.parents {
+            if peer == &c.subject
+                || !groups.iter().any(|g| {
+                    parents.contains(g)
+                        && positive_edge(&self.brain, &Claim::membership(&c.subject, g)).is_some()
+                        && positive_edge(&self.brain, &Claim::membership(peer, g)).is_some()
+                })
+            {
+                continue;
+            }
+            let facts = graph::evidence(
+                &self.brain,
+                &Claim {
+                    subject: peer.clone(),
+                    ..c.clone()
+                },
+            );
+            match (
+                facts.iter().any(|s| s.positive),
+                facts.iter().any(|s| !s.positive),
+            ) {
+                (true, false) => yes += 1,
+                (false, true) => no += 1,
+                _ => {}
+            }
+        }
+        (yes, no)
     }
 
     fn predict(&mut self, c: &Claim) -> Result<f32, Error> {
@@ -344,7 +385,12 @@ impl Dialogue {
                     && self.graph.skills.contains(&c.object)
                     && self.graph.parents.contains_key(&c.subject)
                 {
-                    Ok(Response::Guess(self.predict(&c)?))
+                    let (yes, no) = self.peers(&c);
+                    Ok(Response::Guess {
+                        score: self.predict(&c)?,
+                        yes,
+                        no,
+                    })
                 } else {
                     Ok(Response::Answer(a))
                 }

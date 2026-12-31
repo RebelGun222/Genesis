@@ -47,3 +47,5 @@ jobs:
           cargo run --locked --release -- --state training.sqlite3 evaluate datasets/check.txt
           cargo run --locked --release -- --state training.sqlite3 priorities
           cargo run --locked --release -- --state training.sqlite3 verify
+      - name: Grounded answers and transfer with and without exceptions
+        run: cargo run --locked --release --example transfer -- 9897ba84f5262cd7

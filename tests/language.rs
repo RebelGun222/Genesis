@@ -99,7 +99,7 @@ fn forecast_and_prompt_are_not_evidence_even_after_eviction() {
     }
     let snapshot = fs::read(&path).unwrap();
     let guess = d.respond("Предположи Дым умеет прыгать?").unwrap();
-    assert!(matches!(guess,Response::Guess(v) if v.is_finite()));
+    assert!(matches!(guess,Response::Guess{score:v,..} if v.is_finite()));
     assert_eq!(ask(&mut d, "Дым умеет прыгать?").verdict, Verdict::Unknown);
     assert!(matches!(
         d.respond("Спроси меня").unwrap(),
@@ -174,4 +174,64 @@ fn failed_write_stops_session_and_rolls_back_both_layers() {
     assert_eq!(d.episodes(), 1);
     assert_eq!(ask(&mut d, "Луна умеет летать?").verdict, Verdict::Unknown);
     assert_eq!(storage::load(&path).unwrap().priorities().count(), 1);
+}
+
+#[test]
+fn peer_counts_exclude_conflicts_and_do_not_repeat_sources_or_groups() {
+    let mut d = Dialogue::default();
+    for line in [
+        "Мир — робот",
+        "Мир — ученик",
+        "Луч — робот",
+        "Луч — ученик",
+        "Луч умеет петь",
+        "Лис — робот",
+        "Лис не умеет петь",
+        "Тень — ученик",
+        "Тень умеет петь",
+        "Звук умеет петь",
+    ] {
+        tell(&mut d, line);
+    }
+    d.respond("/источник Олег").unwrap();
+    tell(&mut d, "Луч умеет петь");
+    tell(&mut d, "Тень не умеет петь");
+    let r = d.respond("предположи мир умеет петь?").unwrap();
+    assert!(matches!(r, Response::Guess { yes: 1, no: 1, .. }));
+    assert_eq!(ask(&mut d, "Мир умеет петь?").verdict, Verdict::Unknown);
+}
+
+#[test]
+fn cli_preserves_a_russian_conversation_across_processes() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("тест памяти.sqlite3");
+    let run = |text: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_genesis"))
+            .arg("--state")
+            .arg(&db)
+            .arg("chat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        let reply = child.wait_with_output().unwrap();
+        assert!(reply.status.success());
+        String::from_utf8(reply.stdout).unwrap()
+    };
+    run("/источник Кирилл\r\nРэй — пёс.\r\nПёс умеет плавать.\r\n/выход\r\n");
+    let before = fs::read(&db).unwrap();
+    let reply = run("Рэй умеет плавать?\nКто такой Рэй?\nЯ не знаю.\n");
+    assert!(reply.contains("рэй — пёс [кирилл] → пёс умеет плавать [кирилл]"));
+    assert!(reply.contains("Не распознал"));
+    assert_eq!(before, fs::read(&db).unwrap());
 }
