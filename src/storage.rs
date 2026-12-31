@@ -1,6 +1,7 @@
 //! SQLite format v2 with transactional migration from v1. Acknowledged mutations have one common transaction boundary.
 //! The header covers all model state except scratch buffers and indexed records.
 mod dynamics;
+pub mod training;
 use crate::{
     brain::Model,
     consolidation::{key, similarity, Index, Review},
@@ -18,6 +19,7 @@ const APP: i32 = 0x47454e53; // GENS
 const VERSION: i32 = 2;
 const REVIEW: i64 = 3;
 const AUDIT: i64 = 4;
+const PRIORITIES: i64 = 6;
 const ARCHIVE_SCHEMA: &str = "
     CREATE TABLE cues(cue INTEGER NOT NULL,slot INTEGER NOT NULL,
                       PRIMARY KEY(cue,slot)) WITHOUT ROWID;
@@ -198,6 +200,7 @@ fn restore(tx: &Transaction<'_>, full: bool, upgrade: bool) -> Result<(i64, Brai
         (n, m, model, tick, Some(index))
     };
     let mut brain = Brain {
+        priorities: Default::default(),
         world: Default::default(),
         model,
         memory: Memory::new(),
@@ -278,6 +281,32 @@ fn restore(tx: &Transaction<'_>, full: bool, upgrade: bool) -> Result<(i64, Brai
         }
     }
     dynamics::restore(tx, &mut brain, full)?;
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='priorities_v1')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        let (count, bytes, crc): (i64, Vec<u8>, u32) = tx.query_row(
+            "SELECT n,data,crc FROM priorities_v1 WHERE id=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        // A previous binary may have appended episodes without training this layer.
+        if !(0..=n as i64).contains(&count) || checksum(PRIORITIES, count, &bytes) != crc {
+            return Err(Error::Invalid("priorities checksum or count"));
+        }
+        brain.priorities = decode(&bytes)?;
+        if !brain.priorities.valid(count as usize, m) {
+            return Err(Error::Invalid("priorities"));
+        }
+        if full {
+            for (name, p) in brain.priorities() {
+                if brain.memory.at(p.last_slot).is_none_or(|e| e.event != name) {
+                    return Err(Error::Invalid("priority source"));
+                }
+            }
+        }
+    }
     if full && version == VERSION {
         verify_archive(tx, &brain, revision)?;
     }
@@ -421,6 +450,15 @@ impl Store {
                 index_episode(&tx, slot, e, &salient(&e.features))?;
             }
         }
+        let n = brain.memory.total() as i64;
+        let skills = encode(&brain.priorities)?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS priorities_v1(
+            id INTEGER PRIMARY KEY CHECK(id=1), n INTEGER NOT NULL, data BLOB NOT NULL, crc INTEGER NOT NULL)")?;
+        tx.execute(
+            "INSERT INTO priorities_v1(id,n,data,crc) VALUES(1,?1,?2,?3)
+            ON CONFLICT(id) DO UPDATE SET n=excluded.n,data=excluded.data,crc=excluded.crc",
+            params![n, &skills, checksum(PRIORITIES, n, &skills)],
+        )?;
         if let Some((slot, t)) = brain.world.pending {
             dynamics::write(&tx, slot, t)?;
         }

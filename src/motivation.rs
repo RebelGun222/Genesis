@@ -1,4 +1,4 @@
-//! A causal, finite-window task scheduler. No labels are accepted at selection time.
+//! A causal task scheduler with short-term drives and persistent priorities. No labels are accepted at selection time.
 use crate::{consolidation::similarity, memory::WINDOW, Brain, Episode, Outcome};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -127,15 +127,25 @@ impl Brain {
     /// Compare event keys without advancing the clock, writing evidence or training
     /// the predictor. Replaying a fixed suffix makes decisions restart-stable.
     pub fn choose(&self, topics: &[&str]) -> Result<Choice, ChoiceError> {
-        self.select(topics, true)
+        self.select(topics, true, true)
+    }
+
+    /// Control from PR #4. Replay the same four heads without persistent skill.
+    pub fn choose_window(&self, topics: &[&str]) -> Result<Choice, ChoiceError> {
+        self.select(topics, true, false)
     }
 
     /// Experimental control with the same drives but constant gate values.
     pub fn choose_fixed(&self, topics: &[&str]) -> Result<Choice, ChoiceError> {
-        self.select(topics, false)
+        self.select(topics, false, false)
     }
 
-    fn select(&self, topics: &[&str], adaptive: bool) -> Result<Choice, ChoiceError> {
+    fn select(
+        &self,
+        topics: &[&str],
+        adaptive: bool,
+        persistent: bool,
+    ) -> Result<Choice, ChoiceError> {
         if topics.is_empty() || topics.len() > MAX_TOPICS {
             return Err(ChoiceError::Size);
         }
@@ -194,7 +204,12 @@ impl Brain {
                 conflict.max(h.reversal * stability),
                 h.unresolved * (0.5 + h.progress) * stability,
             ];
-            let scores = std::array::from_fn(|i| raw[i] * (0.5 + gates[i]) * freshness);
+            let factor = if persistent {
+                self.priority(topic).unwrap_or_default().multiplier()
+            } else {
+                1.
+            };
+            let scores = std::array::from_fn(|i| raw[i] * (0.5 + gates[i]) * freshness * factor);
             let mut primary = 0;
             for i in 1..4 {
                 if scores[i] > scores[primary] {

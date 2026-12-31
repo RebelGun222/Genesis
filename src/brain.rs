@@ -56,6 +56,7 @@ pub(crate) struct Model {
 }
 
 pub struct Brain {
+    pub(crate) priorities: crate::priorities::Priorities,
     pub(crate) world: crate::world::World,
     pub(crate) model: Model,
     pub(crate) index: Index,
@@ -74,6 +75,7 @@ impl Brain {
     pub fn new(dimension: usize) -> Self {
         assert!(dimension > 0);
         Self {
+            priorities: Default::default(),
             index: Index::new(dimension),
             world: Default::default(),
             model: Model {
@@ -257,6 +259,8 @@ impl Brain {
             self.memory
                 .record(event, sensory.to_vec(), prediction, observation, outcome);
         self.memory.annotate_last(belief_id, &hypotheses);
+        self.priorities
+            .update(belief_id, slot, observation, prediction);
         self.index
             .observe(slot, self.memory.at(slot).unwrap(), &cues);
         for i in cues {
