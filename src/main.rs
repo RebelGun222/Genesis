@@ -8,6 +8,10 @@ use std::path::Path;
 use std::process::ExitCode;
 
 const USAGE: &str = "genesis                                      demo in data/demo.sqlite3
+genesis --state PATH core-fit|core-read FILE UPDATES [SEED]
+genesis --state PATH core-eval|core-score FILE
+genesis --state PATH core-info
+genesis --state PATH core-next WORDS...
 genesis --state PATH chat
 genesis --state PATH train FILE [LIMIT]
 genesis --state PATH evaluate FILE
@@ -64,6 +68,7 @@ fn run() -> Result<()> {
         [help] if help == "--help" || help == "-h" => println!("{USAGE}"),
         [flag, path, cmd, rest @ ..] if flag == "--state" && !path.is_empty() => {
             match cmd.as_str() {
+                name if name.starts_with("core-") => core_cmd(Path::new(path), name, rest)?,
                 "chat" if rest.is_empty() => chat(Path::new(path))?,
                 "train" if (1..=2).contains(&rest.len()) => {
                     let limit = rest
@@ -409,5 +414,42 @@ fn chat(path: &Path) -> Result<()> {
             Err(e) => println!("{e}"),
         }
     }
+    Ok(())
+}
+
+fn core_cmd(path: &Path, cmd: &str, args: &[String]) -> Result<()> {
+    use genesis::core_net::{self, Corpus};
+    let model = match (cmd, args) {
+        ("core-info", []) => core_net::load(path)?,
+        ("core-fit" | "core-read", [file, steps, rest @ ..]) if rest.len() <= 1 => {
+            let data = Corpus::read(file, cmd == "core-read")?;
+            core_net::fit(
+                path,
+                &data,
+                steps.parse()?,
+                rest.first().map(|s| s.parse()).transpose()?,
+            )?
+        }
+        ("core-eval" | "core-score", [file]) => {
+            let model = core_net::load(path)?;
+            let data = Corpus::read(file, cmd == "core-score")?;
+            let (s, _) = model.evaluate(&data, false)?;
+            println!("hits={}/{} nll={:.6}", s.hits, s.count, s.mean_loss);
+            return Ok(());
+        }
+        ("core-next", words) if !words.is_empty() => {
+            let model = core_net::load(path)?;
+            let (word, p) = model.predict(words)?;
+            println!("{word}  p={p:.6}");
+            return Ok(());
+        }
+        _ => return Err(USAGE.into()),
+    };
+    println!(
+        "updates={} vocab={} parameters={}",
+        model.steps(),
+        model.vocab(),
+        model.parameters()
+    );
     Ok(())
 }
